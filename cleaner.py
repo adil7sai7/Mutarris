@@ -133,6 +133,10 @@ from ui_theme import (
 )
 import advanced_tools
 try:
+    import ai_runtime
+except Exception:
+    ai_runtime = None
+try:
     import updater
 except Exception:
     updater = None
@@ -1104,73 +1108,98 @@ def split_conjoined_bubble(solid_mask, seed_pt=None, text_mask=None):
         arc_chk = float(cv2.arcLength(c, True))
         circ_chk = (4.0 * math.pi * area / (arc_chk * arc_chk)) if arc_chk > 0 else 1.0
         deep_defects_n = sum(1 for d_val, _ in defects_pts if d_val > 12.0)
-        if deep_defects_n >= 5 and sol_chk < 0.72 and circ_chk < 0.35:
+        aspect_chain = max(bw / max(1.0, float(bh)), bh / max(1.0, float(bw)))
+        if deep_defects_n >= 6 and sol_chk < 0.70 and circ_chk < 0.35 and aspect_chain < 1.85:
             return [solid_mask]
     except Exception:
         pass
 
-    top_candidates = [(d, p) for d, p in defects_pts if p[1] < by + 0.45 * bh and bx + 0.12 * bw < p[0] < bx + 0.88 * bw]
-    bot_candidates = [(d, p) for d, p in defects_pts if p[1] > by + 0.55 * bh and bx + 0.12 * bw < p[0] < bx + 0.88 * bw]
-    left_candidates = [(d, p) for d, p in defects_pts if p[0] < bx + 0.45 * bw and by + 0.12 * bh < p[1] < by + 0.88 * bh]
-    right_candidates = [(d, p) for d, p in defects_pts if p[0] > bx + 0.55 * bw and by + 0.12 * bh < p[1] < by + 0.88 * bh]
+    top_candidates = [(d, p) for d, p in defects_pts if p[1] < by + 0.45 * bh and bx + 0.10 * bw < p[0] < bx + 0.90 * bw]
+    bot_candidates = [(d, p) for d, p in defects_pts if p[1] > by + 0.55 * bh and bx + 0.10 * bw < p[0] < bx + 0.90 * bw]
+    left_candidates = [(d, p) for d, p in defects_pts if p[0] < bx + 0.45 * bw and by + 0.10 * bh < p[1] < by + 0.90 * bh]
+    right_candidates = [(d, p) for d, p in defects_pts if p[0] > bx + 0.55 * bw and by + 0.10 * bh < p[1] < by + 0.90 * bh]
+
+    is_wide_chain = (bw >= 1.32 * bh)
+    is_tall_chain = (bh >= 1.32 * bw)
 
     best_cut = None
     best_score = -1.0
 
-    def _cut_valid_for_text(pt_a, pt_b, test_m, nc, labels, stats):
+    def _cut_valid_for_text(pt_a, pt_b, test_m, nc, labels, stats, allow_graze=False):
         """منع تقطيع الفقاعات السحابية أو المرور فوق نص أو ترك نصف بلا نص حقيقي."""
         if text_mask is None:
             return True
-        line_m = np.zeros((h, w), dtype=np.uint8)
-        cv2.line(line_m, (int(pt_a[0]), int(pt_a[1])), (int(pt_b[0]), int(pt_b[1])), 255, 5)
-        if np.count_nonzero(cv2.bitwise_and(line_m, text_mask)) > 6:
-            return False
+        if allow_graze:
+            line_1 = np.zeros((h, w), dtype=np.uint8)
+            cv2.line(line_1, (int(pt_a[0]), int(pt_a[1])), (int(pt_b[0]), int(pt_b[1])), 255, 1)
+            cut_len = max(1, int(np.count_nonzero(line_1)))
+            hit_1 = int(np.count_nonzero(cv2.bitwise_and(line_1, text_mask)))
+            if hit_1 > max(6, int(cut_len * 0.14)):
+                return False
+        else:
+            line_m = np.zeros((h, w), dtype=np.uint8)
+            cv2.line(line_m, (int(pt_a[0]), int(pt_a[1])), (int(pt_b[0]), int(pt_b[1])), 255, 5)
+            if np.count_nonzero(cv2.bitwise_and(line_m, text_mask)) > 6:
+                return False
         if nc < 3:
             return False
         # اختيار أكبر مكوّنين بعد القصّ والتأكد أن كليهما يحوي نصًا حقيقيًا
         order = sorted(range(1, nc), key=lambda idx_c: int(stats[idx_c, 4]), reverse=True)[:2]
         t1 = int(np.count_nonzero((labels == order[0]) & (text_mask > 0)))
         t2 = int(np.count_nonzero((labels == order[1]) & (text_mask > 0)))
-        if t1 < 120 or t2 < 120:
+        min_t_px = 80 if (is_wide_chain or is_tall_chain) else 120
+        min_t_ratio = 0.08 if (is_wide_chain or is_tall_chain) else 0.12
+        if t1 < min_t_px or t2 < min_t_px:
             return False
-        if min(t1, t2) / max(1, t1 + t2) < 0.12:
+        if min(t1, t2) / max(1, t1 + t2) < min_t_ratio:
             return False
         return True
 
-    # 1. تقييم الشقوق بين ثنيتين متقابلتين مع فحص التخصر الصارم (Neck Constriction)
+    # 1. تقييم الشقوق بين ثنيتين متقابلتين مع فحص التخصر (يدعم السلاسل الطويلة 3/4/5 فقاعات متجاورة)
+    min_notch_h = 7.0 if is_wide_chain else 14.0
+    max_dx_frac = 0.20 if is_wide_chain else 0.35
+    max_neck_h = 0.88 if is_wide_chain else 0.65
+    min_area_ratio = 0.12 if (is_wide_chain or is_tall_chain) else 0.15
+
     for td, tp in top_candidates:
         for bd, bp in bot_candidates:
-            if td < 14.0 or bd < 14.0:
+            if td < min_notch_h or bd < min_notch_h:
                 continue
             dx = abs(tp[0] - bp[0])
             neck = np.hypot(dx, tp[1] - bp[1])
-            if dx <= 0.35 * bw and neck <= 0.65 * bh:
+            if dx <= max_dx_frac * bw and neck <= max_neck_h * bh:
                 test_m = solid_mask.copy()
                 cv2.line(test_m, (int(tp[0]), int(tp[1])), (int(bp[0]), int(bp[1])), 0, 3)
                 nc, labels, stats, _ = cv2.connectedComponentsWithStats(test_m)
-                if nc >= 3 and _cut_valid_for_text(tp, bp, test_m, nc, labels, stats):
-                    a1, a2 = stats[1, 4], stats[2, 4]
+                if nc >= 3 and _cut_valid_for_text(tp, bp, test_m, nc, labels, stats, allow_graze=is_wide_chain):
+                    order_a = sorted(range(1, nc), key=lambda idx_c: int(stats[idx_c, 4]), reverse=True)[:2]
+                    a1, a2 = stats[order_a[0], 4], stats[order_a[1], 4]
                     ratio = min(a1, a2) / max(1, a1 + a2)
-                    if ratio >= 0.15:
+                    if ratio >= min_area_ratio:
                         score = ratio / (1.0 + 0.005 * dx) + 0.3
                         if score > best_score:
                             best_score = score
                             best_cut = (tp, bp)
 
+    min_notch_v = 7.0 if is_tall_chain else 14.0
+    max_dy_frac = 0.20 if is_tall_chain else 0.35
+    max_neck_w = 0.88 if is_tall_chain else 0.65
+
     for ld, lp in left_candidates:
         for rd, rp in right_candidates:
-            if ld < 14.0 or rd < 14.0:
+            if ld < min_notch_v or rd < min_notch_v:
                 continue
             dy = abs(lp[1] - rp[1])
             neck = np.hypot(dy, lp[0] - rp[0])
-            if dy <= 0.35 * bh and neck <= 0.65 * bw:
+            if dy <= max_dy_frac * bh and neck <= max_neck_w * bw:
                 test_m = solid_mask.copy()
                 cv2.line(test_m, (int(lp[0]), int(lp[1])), (int(rp[0]), int(rp[1])), 0, 3)
                 nc, labels, stats, _ = cv2.connectedComponentsWithStats(test_m)
-                if nc >= 3 and _cut_valid_for_text(lp, rp, test_m, nc, labels, stats):
-                    a1, a2 = stats[1, 4], stats[2, 4]
+                if nc >= 3 and _cut_valid_for_text(lp, rp, test_m, nc, labels, stats, allow_graze=is_tall_chain):
+                    order_a = sorted(range(1, nc), key=lambda idx_c: int(stats[idx_c, 4]), reverse=True)[:2]
+                    a1, a2 = stats[order_a[0], 4], stats[order_a[1], 4]
                     ratio = min(a1, a2) / max(1, a1 + a2)
-                    if ratio >= 0.15:
+                    if ratio >= min_area_ratio:
                         score = ratio / (1.0 + 0.005 * dy) + 0.3
                         if score > best_score:
                             best_score = score
@@ -1189,7 +1218,7 @@ def split_conjoined_bubble(solid_mask, seed_pt=None, text_mask=None):
                 test_m = solid_mask.copy()
                 cv2.line(test_m, (px, py), opp_pt, 0, 3)
                 nc, labels, stats, _ = cv2.connectedComponentsWithStats(test_m)
-                if nc >= 3 and _cut_valid_for_text((px, py), opp_pt, test_m, nc, labels, stats):
+                if nc >= 3 and _cut_valid_for_text((px, py), opp_pt, test_m, nc, labels, stats, allow_graze=False):
                     a1, a2 = stats[1, 4], stats[2, 4]
                     ratio = min(a1, a2) / max(1, a1 + a2)
                     w1, w2 = stats[1, 2], stats[2, 2]
@@ -1205,7 +1234,7 @@ def split_conjoined_bubble(solid_mask, seed_pt=None, text_mask=None):
                 test_m = solid_mask.copy()
                 cv2.line(test_m, (px, py), opp_pt, 0, 3)
                 nc, labels, stats, _ = cv2.connectedComponentsWithStats(test_m)
-                if nc >= 3 and _cut_valid_for_text((px, py), opp_pt, test_m, nc, labels, stats):
+                if nc >= 3 and _cut_valid_for_text((px, py), opp_pt, test_m, nc, labels, stats, allow_graze=False):
                     a1, a2 = stats[1, 4], stats[2, 4]
                     ratio = min(a1, a2) / max(1, a1 + a2)
                     w1, w2 = stats[1, 2], stats[2, 2]
@@ -1221,7 +1250,7 @@ def split_conjoined_bubble(solid_mask, seed_pt=None, text_mask=None):
                 test_m = solid_mask.copy()
                 cv2.line(test_m, (px, py), opp_pt, 0, 3)
                 nc, labels, stats, _ = cv2.connectedComponentsWithStats(test_m)
-                if nc >= 3 and _cut_valid_for_text((px, py), opp_pt, test_m, nc, labels, stats):
+                if nc >= 3 and _cut_valid_for_text((px, py), opp_pt, test_m, nc, labels, stats, allow_graze=False):
                     a1, a2 = stats[1, 4], stats[2, 4]
                     ratio = min(a1, a2) / max(1, a1 + a2)
                     h1, h2 = stats[1, 3], stats[2, 3]
@@ -1237,13 +1266,84 @@ def split_conjoined_bubble(solid_mask, seed_pt=None, text_mask=None):
                 test_m = solid_mask.copy()
                 cv2.line(test_m, (px, py), opp_pt, 0, 3)
                 nc, labels, stats, _ = cv2.connectedComponentsWithStats(test_m)
-                if nc >= 3 and _cut_valid_for_text((px, py), opp_pt, test_m, nc, labels, stats):
+                if nc >= 3 and _cut_valid_for_text((px, py), opp_pt, test_m, nc, labels, stats, allow_graze=False):
                     a1, a2 = stats[1, 4], stats[2, 4]
                     ratio = min(a1, a2) / max(1, a1 + a2)
                     h1, h2 = stats[1, 3], stats[2, 3]
                     if ratio >= 0.22 and min(h1, h2) >= 0.28 * bh and ratio > best_score:
                         best_score = ratio
                         best_cut = (pt, opp_pt)
+
+    # 2b. خطة بديلة للسلاسل الطويلة (3 أو 4+ فقاعات متلاصقة بخصر ناعم): البحث عن أعمق وادٍ في سماكة الفقاعة
+    if best_cut is None and (bw >= 1.8 * bh or bh >= 1.8 * bw):
+        if bw >= 1.8 * bh:
+            x_lo = max(bx + 1, int(bx + 0.14 * bw))
+            x_hi = min(bx + bw - 1, int(bx + 0.86 * bw))
+            valleys = []
+            roi_cols = solid_mask[by:by + bh, x_lo:x_hi]
+            if roi_cols.size > 0 and roi_cols.shape[1] >= 12:
+                col_h = (roi_cols > 0).sum(axis=0).astype(np.float32)
+                k_smooth = max(3, min(11, (roi_cols.shape[1] // 18) | 1))
+                col_hs = cv2.GaussianBlur(col_h.reshape(1, -1), (k_smooth, 1), 0).ravel()
+                for idx_x in range(2, len(col_hs) - 2):
+                    val = float(col_hs[idx_x])
+                    if val <= col_hs[idx_x - 1] and val <= col_hs[idx_x + 1] and val < max(col_hs[idx_x - 2], col_hs[idx_x + 2]):
+                        lp_max = float(col_hs[:idx_x].max()) if idx_x > 0 else val
+                        rp_max = float(col_hs[idx_x + 1:].max()) if idx_x + 1 < len(col_hs) else val
+                        min_pk = min(lp_max, rp_max)
+                        if min_pk > 10.0 and val <= 0.88 * min_pk:
+                            xv = x_lo + idx_x
+                            ys_v = np.where(solid_mask[by:by + bh, xv] > 0)[0]
+                            if len(ys_v) >= 2:
+                                top_in = int(ys_v[0])
+                                bot_in = int((bh - 1) - ys_v[-1])
+                                if top_in >= 4 and bot_in >= 4:
+                                    valleys.append((min_pk - val, xv, by + int(ys_v[0]), by + int(ys_v[-1])))
+                valleys.sort(reverse=True)
+                for _, xv, yt, yb in valleys[:8]:
+                    test_m = solid_mask.copy()
+                    cv2.line(test_m, (xv, max(0, yt - 2)), (xv, min(h - 1, yb + 2)), 0, 3)
+                    nc, labels, stats, _ = cv2.connectedComponentsWithStats(test_m)
+                    if nc >= 3 and _cut_valid_for_text((xv, yt), (xv, yb), test_m, nc, labels, stats, allow_graze=True):
+                        order_a = sorted(range(1, nc), key=lambda idx_c: int(stats[idx_c, 4]), reverse=True)[:2]
+                        a1, a2 = stats[order_a[0], 4], stats[order_a[1], 4]
+                        if min(a1, a2) / max(1, a1 + a2) >= 0.12:
+                            best_cut = ((xv, max(0, yt - 2)), (xv, min(h - 1, yb + 2)))
+                            break
+        else:
+            y_lo = max(by + 1, int(by + 0.14 * bh))
+            y_hi = min(by + bh - 1, int(by + 0.86 * bh))
+            valleys = []
+            roi_rows = solid_mask[y_lo:y_hi, bx:bx + bw]
+            if roi_rows.size > 0 and roi_rows.shape[0] >= 12:
+                row_w = (roi_rows > 0).sum(axis=1).astype(np.float32)
+                k_smooth = max(3, min(11, (roi_rows.shape[0] // 18) | 1))
+                row_ws = cv2.GaussianBlur(row_w.reshape(-1, 1), (1, k_smooth), 0).ravel()
+                for idx_y in range(2, len(row_ws) - 2):
+                    val = float(row_ws[idx_y])
+                    if val <= row_ws[idx_y - 1] and val <= row_ws[idx_y + 1] and val < max(row_ws[idx_y - 2], row_ws[idx_y + 2]):
+                        tp_max = float(row_ws[:idx_y].max()) if idx_y > 0 else val
+                        bp_max = float(row_ws[idx_y + 1:].max()) if idx_y + 1 < len(row_ws) else val
+                        min_pk = min(tp_max, bp_max)
+                        if min_pk > 10.0 and val <= 0.88 * min_pk:
+                            yv = y_lo + idx_y
+                            xs_v = np.where(solid_mask[yv, bx:bx + bw] > 0)[0]
+                            if len(xs_v) >= 2:
+                                l_in = int(xs_v[0])
+                                r_in = int((bw - 1) - xs_v[-1])
+                                if l_in >= 4 and r_in >= 4:
+                                    valleys.append((min_pk - val, yv, bx + int(xs_v[0]), bx + int(xs_v[-1])))
+                valleys.sort(reverse=True)
+                for _, yv, xl, xr in valleys[:8]:
+                    test_m = solid_mask.copy()
+                    cv2.line(test_m, (max(0, xl - 2), yv), (min(w - 1, xr + 2), yv), 0, 3)
+                    nc, labels, stats, _ = cv2.connectedComponentsWithStats(test_m)
+                    if nc >= 3 and _cut_valid_for_text((xl, yv), (xr, yv), test_m, nc, labels, stats, allow_graze=True):
+                        order_a = sorted(range(1, nc), key=lambda idx_c: int(stats[idx_c, 4]), reverse=True)[:2]
+                        a1, a2 = stats[order_a[0], 4], stats[order_a[1], 4]
+                        if min(a1, a2) / max(1, a1 + a2) >= 0.12:
+                            best_cut = ((max(0, xl - 2), yv), (min(w - 1, xr + 2), yv))
+                            break
 
     if best_cut is not None:
         p1, p2 = best_cut
@@ -1301,6 +1401,7 @@ class MangaAIDetector:
 
     def __init__(self):
         self.session = None
+        self._model_path = None
         candidates = [
             os.path.join(base, "models", "comictextdetector.pt.onnx")
             for base in _get_app_resource_dirs()
@@ -1309,17 +1410,60 @@ class MangaAIDetector:
         ]
         for path in candidates:
             if os.path.exists(path):
-                try:
-                    import onnxruntime as ort
-                    opts = ort.SessionOptions()
-                    opts.intra_op_num_threads = 4
-                    self.session = ort.InferenceSession(path, sess_options=opts, providers=['CPUExecutionProvider'])
-                    break
-                except Exception as e:
-                    print("Error loading ComicTextDetector ONNX model:", e)
+                self._model_path = path
+                break
+        if ai_runtime is not None:
+            ai_runtime.register_model_holder(self)
+        self._ensure_loaded()
+
+    def is_loaded(self):
+        return self.session is not None
+
+    def release_model(self):
+        had = self.session is not None
+        self.session = None
+        return had
+
+    def _ensure_loaded(self):
+        if self.session is not None:
+            return True
+        if not self._model_path or not os.path.exists(self._model_path):
+            return False
+        try:
+            if ai_runtime is not None:
+                self.session, _ = ai_runtime.create_onnx_session(self._model_path, allow_gpu=True, threads=4, tag="comic_text_detector")
+            else:
+                import onnxruntime as ort
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = 4
+                self.session = ort.InferenceSession(self._model_path, sess_options=opts, providers=['CPUExecutionProvider'])
+            return True
+        except Exception as e:
+            print("Error loading ComicTextDetector ONNX model:", e)
+            self.session = None
+            return False
 
     def is_available(self):
-        return self.session is not None
+        return bool(self._model_path and os.path.exists(self._model_path))
+
+    def _run_session(self, blob):
+        if not self._ensure_loaded():
+            return None
+        if ai_runtime is not None:
+            ai_runtime.touch_model_holder(self)
+        try:
+            return self.session.run(None, {'images': blob})
+        except Exception as e:
+            # GPU provider fallback to CPU cleanly
+            try:
+                import onnxruntime as ort
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = 4
+                self.session = ort.InferenceSession(self._model_path, sess_options=opts, providers=['CPUExecutionProvider'])
+                return self.session.run(None, {'images': blob})
+            except Exception as e2:
+                print("AI Inference error:", e, e2)
+                return None
 
     def detect_bubbles(self, img_bgr, margin_px=4):
         """
@@ -1342,10 +1486,8 @@ class MangaAIDetector:
         rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         blob = np.transpose(rgb, (2, 0, 1))[np.newaxis, ...]
 
-        try:
-            outputs = self.session.run(None, {'images': blob})
-        except Exception as e:
-            print("AI Inference error:", e)
+        outputs = self._run_session(blob)
+        if outputs is None:
             return []
 
         seg = outputs[1][0, 0]
@@ -1393,13 +1535,14 @@ class MangaAIDetector:
             ch = l_stats[li, cv2.CC_STAT_HEIGHT]
             carea = l_stats[li, cv2.CC_STAT_AREA]
             if max(cw, ch) > 75 or carea > 700:
-                if carea <= 6500 and max(cw, ch) <= 180:
+                if carea <= 28000 and max(cw, ch) <= 340:
                     lx = l_stats[li, cv2.CC_STAT_LEFT]
                     ly = l_stats[li, cv2.CC_STAT_TOP]
                     comp_roi = (l_labels[ly:ly + ch, lx:lx + cw] == li)
                     ov_ratio = float(np.count_nonzero(comp_roi & (text_dil[ly:ly + ch, lx:lx + cw] > 0))) / max(1.0, float(carea))
                     conf_ov = float(np.count_nonzero(comp_roi & (confirmed_text_mask[ly:ly + ch, lx:lx + cw] > 0))) / max(1.0, float(carea))
-                    if ov_ratio >= 0.40 and conf_ov >= 0.15:
+                    seg_mean_c = float(orig_seg[ly:ly + ch, lx:lx + cw][comp_roi].mean()) if carea > 0 else 0.0
+                    if ov_ratio >= 0.32 and (conf_ov >= 0.10 or seg_mean_c >= 0.35):
                         continue
                 clean_binary[l_labels == li] = 0
 
@@ -1413,13 +1556,14 @@ class MangaAIDetector:
             ch = l_stats_s[li, cv2.CC_STAT_HEIGHT]
             carea = l_stats_s[li, cv2.CC_STAT_AREA]
             if max(cw, ch) > 70 or carea > 650:
-                if carea <= 6500 and max(cw, ch) <= 180:
+                if carea <= 28000 and max(cw, ch) <= 340:
                     lx = l_stats_s[li, cv2.CC_STAT_LEFT]
                     ly = l_stats_s[li, cv2.CC_STAT_TOP]
                     comp_roi = (l_labels_s[ly:ly + ch, lx:lx + cw] == li)
                     ov_ratio = float(np.count_nonzero(comp_roi & (text_dil[ly:ly + ch, lx:lx + cw] > 0))) / max(1.0, float(carea))
                     conf_ov = float(np.count_nonzero(comp_roi & (confirmed_text_mask[ly:ly + ch, lx:lx + cw] > 0))) / max(1.0, float(carea))
-                    if ov_ratio >= 0.40 and conf_ov >= 0.15:
+                    seg_mean_c = float(orig_seg[ly:ly + ch, lx:lx + cw][comp_roi].mean()) if carea > 0 else 0.0
+                    if ov_ratio >= 0.32 and (conf_ov >= 0.10 or seg_mean_c >= 0.35):
                         continue
                 clean_binary_sealed[l_labels_s == li] = 0
 
@@ -1545,16 +1689,24 @@ class MangaAIDetector:
                     n_di, lbl_di, st_di, _ = cv2.connectedComponentsWithStats(dark_in, 8)
                     art_hole_roi = np.zeros_like(dark_in)
                     has_art_hole = False
+                    text_env_roi = cv2.dilate(text_mask[ry0:ry1, rx0:rx1], np.ones((25, 25), np.uint8))
                     for di in range(1, n_di):
                         d_area = int(st_di[di, cv2.CC_STAT_AREA])
                         d_w = int(st_di[di, cv2.CC_STAT_WIDTH])
                         d_h = int(st_di[di, cv2.CC_STAT_HEIGHT])
-                        if d_area >= 350 and max(d_w, d_h) >= 26:
+                        if d_area >= 1800 and max(d_w, d_h) >= 48 and min(d_w, d_h) >= 24:
                             lx_d = int(st_di[di, cv2.CC_STAT_LEFT])
                             ly_d = int(st_di[di, cv2.CC_STAT_TOP])
                             comp_d = (lbl_di[ly_d:ly_d + d_h, lx_d:lx_d + d_w] == di)
                             conf_d = float(np.count_nonzero(comp_d & (confirmed_text_mask[ry0 + ly_d:ry0 + ly_d + d_h, rx0 + lx_d:rx0 + lx_d + d_w] > 0))) / max(1.0, float(d_area))
-                            if conf_d < 0.15:
+                            seg_d = float(np.count_nonzero(comp_d & (text_mask[ry0 + ly_d:ry0 + ly_d + d_h, rx0 + lx_d:rx0 + lx_d + d_w] > 0))) / max(1.0, float(d_area))
+                            seg_mean_d = float(orig_seg[ry0 + ly_d:ry0 + ly_d + d_h, rx0 + lx_d:rx0 + lx_d + d_w][comp_d].mean()) if d_area > 0 else 0.0
+                            in_text_env = float(np.count_nonzero(comp_d & (text_env_roi[ly_d:ly_d + d_h, lx_d:lx_d + d_w] > 0))) / max(1.0, float(d_area))
+                            fill_ratio_d = float(d_area) / max(1.0, float(d_w * d_h))
+                            # منع حفر فجوات بيضاء حول الحروف الإنجليزية العريضة/المائلة أو داخل غلاف النص
+                            if in_text_env >= 0.40 and fill_ratio_d < 0.58:
+                                continue
+                            if conf_d < 0.08 and seg_d < 0.15 and seg_mean_d < 0.18:
                                 comp_u8 = comp_d.astype(np.uint8) * 255
                                 d_cnts, _ = cv2.findContours(comp_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                                 if d_cnts:
@@ -1594,6 +1746,37 @@ class MangaAIDetector:
                     mid_g_s = float(np.count_nonzero((s_gray >= 115) & (s_gray <= 230))) / len(s_gray)
                 else:
                     pure_w_s, mid_g_s = 1.0, 0.0
+
+                # منع تسرّب التبييض إلى المساحات البيضاء المفتوحة داخل اللوحة (مثل خلفية الأخطبوط)
+                text_cov_s = float(text_in_lobe) / max(1.0, float(s_area))
+                if s_area > 30000 and text_cov_s < 0.04 and (solidity_s < 0.85 or circ_s < 0.45):
+                    continue
+                if s_area > 18000 and len(ys_s) > 0:
+                    ty_s, tx_s = np.where((text_mask[ry0:ry1, rx0:rx1] > 0) & (orig_s_mask[ry0:ry1, rx0:rx1] > 0))
+                    if len(ty_s) > 0:
+                        t_bb_area = float((int(tx_s.max()) - int(tx_s.min()) + 1) * (int(ty_s.max()) - int(ty_s.min()) + 1))
+                        if t_bb_area > 0 and (float(s_area) / t_bb_area) > 4.2 and solidity_s < 0.80:
+                            continue
+
+                # منع التبييض الصلب على الخلفيات المخطّطة (خطوط متوازية / تون) لتحويلها إلى مسار الترميم
+                if mid_g_s > 0.16:
+                    continue
+                if len(ys_s) > 0:
+                    bg_roi_b = bg_mask_s[ry0:ry1, rx0:rx1] > 0
+                    g_roi_b = gray[ry0:ry1, rx0:rx1].astype(np.int16)
+                    if bg_roi_b.shape[0] > 2 and bg_roi_b.shape[1] > 2 and np.count_nonzero(bg_roi_b) >= 120:
+                        h_pair = bg_roi_b[:, :-1] & bg_roi_b[:, 1:]
+                        v_pair = bg_roi_b[:-1, :] & bg_roi_b[1:, :]
+                        h_tr = (np.abs(g_roi_b[:, 1:] - g_roi_b[:, :-1]) > 28) & h_pair
+                        v_tr = (np.abs(g_roi_b[1:, :] - g_roi_b[:-1, :]) > 28) & v_pair
+                        n_hp = int(np.count_nonzero(h_pair))
+                        n_vp = int(np.count_nonzero(v_pair))
+                        edge_den = max(
+                            (float(np.count_nonzero(h_tr)) / n_hp) if n_hp > 40 else 0.0,
+                            (float(np.count_nonzero(v_tr)) / n_vp) if n_vp > 40 else 0.0,
+                        )
+                        if edge_den > 0.18:
+                            continue
                 is_spiky_bubble = False
                 if (
                     pure_w_s >= 0.86
@@ -1703,10 +1886,8 @@ class MangaAIDetector:
         rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         blob = np.transpose(rgb, (2, 0, 1))[np.newaxis, ...]
 
-        try:
-            outputs = self.session.run(None, {'images': blob})
-        except Exception as e:
-            print("AI Inference error:", e)
+        outputs = self._run_session(blob)
+        if outputs is None:
             return (None, [], None) if return_prob else (None, [])
 
         seg = outputs[1][0, 0]
@@ -1750,10 +1931,8 @@ class MangaAIDetector:
         rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         blob = np.transpose(rgb, (2, 0, 1))[np.newaxis, ...]
 
-        try:
-            outputs = self.session.run(None, {'images': blob})
-        except Exception as e:
-            print("AI Inference error:", e)
+        outputs = self._run_session(blob)
+        if outputs is None:
             return None, []
 
         seg = outputs[1][0, 0]
@@ -1799,6 +1978,7 @@ class MangaInpainter:
 
     def __init__(self):
         self.session = None
+        self._model_path = None
         candidates = [
             os.path.join(base, "models", "lama_mat.onnx")
             for base in _get_app_resource_dirs()
@@ -1807,19 +1987,110 @@ class MangaInpainter:
         ]
         for path in candidates:
             if os.path.exists(path):
-                try:
-                    import onnxruntime as ort
-                    opts = ort.SessionOptions()
-                    cpu_cnt = os.cpu_count() or 4
-                    opts.intra_op_num_threads = min(8, max(4, cpu_cnt - 2))
-                    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                    self.session = ort.InferenceSession(path, sess_options=opts, providers=['CPUExecutionProvider'])
-                    break
-                except Exception as e:
-                    print("Error loading LaMa Inpainter ONNX model:", e)
+                self._model_path = path
+                break
+        if ai_runtime is not None:
+            ai_runtime.register_model_holder(self)
+        self._ensure_loaded()
+
+    def is_loaded(self):
+        return self.session is not None
+
+    def release_model(self):
+        had = self.session is not None
+        self.session = None
+        return had
+
+    def _ensure_loaded(self):
+        if self.session is not None:
+            return True
+        if not self._model_path or not os.path.exists(self._model_path):
+            return False
+        try:
+            cpu_cnt = os.cpu_count() or 4
+            threads = min(8, max(4, cpu_cnt - 2))
+            if ai_runtime is not None:
+                self.session, _ = ai_runtime.create_onnx_session(self._model_path, allow_gpu=True, threads=threads, tag="lama_inpaint")
+            else:
+                import onnxruntime as ort
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = threads
+                opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                self.session = ort.InferenceSession(self._model_path, sess_options=opts, providers=['CPUExecutionProvider'])
+            return True
+        except Exception as e:
+            print("Error loading LaMa Inpainter ONNX model:", e)
+            self.session = None
+            return False
 
     def is_available(self):
-        return self.session is not None
+        return bool(self._model_path and os.path.exists(self._model_path))
+
+    @staticmethod
+    def _try_periodic_stripe_inpaint(img_bgr_crop, mask_crop):
+        """إعادة بناء الخلفيات المخطّطة المتوازية (أفقيًّا أو عموديًّا) بانتظام تام بدل تشويهها بالتبييض أو الترميم."""
+        try:
+            h, w = img_bgr_crop.shape[:2]
+            if h < 12 or w < 12:
+                return None
+            m_bin = (mask_crop > 20).astype(np.uint8)
+            if not np.any(m_bin):
+                return None
+            ring = cv2.subtract(
+                cv2.dilate(m_bin, np.ones((25, 25), np.uint8)),
+                cv2.dilate(m_bin, np.ones((3, 3), np.uint8)),
+            )
+            if np.count_nonzero(ring) < 80:
+                return None
+            gray = cv2.cvtColor(img_bgr_crop, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+            def _check_axis_stripes(g_arr, ring_arr):
+                row_stds = []
+                row_meds = []
+                for ry in range(g_arr.shape[0]):
+                    vals = g_arr[ry, ring_arr[ry] > 0]
+                    if vals.size >= 8:
+                        row_stds.append(float(np.std(vals)))
+                        row_meds.append(float(np.median(vals)))
+                if len(row_meds) < 6:
+                    return False
+                return (float(np.median(row_stds)) < 10.0) and (float(np.std(row_meds)) > 22.0)
+
+            def _reconstruct_horizontal(bgr_arr, m_arr):
+                out = bgr_arr.copy()
+                hh, ww = m_arr.shape
+                for y in range(hh):
+                    m_row = m_arr[y] > 0
+                    if not np.any(m_row):
+                        continue
+                    valid_xs = np.where(~m_row)[0]
+                    if valid_xs.size == 0:
+                        continue
+                    valid_vals = bgr_arr[y, valid_xs].astype(np.float32)
+                    bad_xs = np.where(m_row)[0]
+                    # استيفاء خطي ناعم بين أقرب بكسلين نظيفين على نفس السطر الأفقي
+                    idx_r = np.searchsorted(valid_xs, bad_xs)
+                    for k_b, bx_i in enumerate(bad_xs):
+                        ir = int(idx_r[k_b])
+                        if ir == 0:
+                            out[y, bx_i] = np.clip(valid_vals[0], 0, 255).astype(np.uint8)
+                        elif ir >= valid_xs.size:
+                            out[y, bx_i] = np.clip(valid_vals[-1], 0, 255).astype(np.uint8)
+                        else:
+                            xl = int(valid_xs[ir - 1])
+                            xr = int(valid_xs[ir])
+                            alpha = float(bx_i - xl) / max(1.0, float(xr - xl))
+                            out[y, bx_i] = np.clip(valid_vals[ir - 1] * (1.0 - alpha) + valid_vals[ir] * alpha, 0, 255).astype(np.uint8)
+                return out
+
+            if _check_axis_stripes(gray, ring):
+                return _reconstruct_horizontal(img_bgr_crop, m_bin)
+            if _check_axis_stripes(gray.T, ring.T):
+                rec_t = _reconstruct_horizontal(np.transpose(img_bgr_crop, (1, 0, 2)), m_bin.T)
+                return np.transpose(rec_t, (1, 0, 2)).copy()
+        except Exception:
+            pass
+        return None
 
     def inpaint_crop(self, img_bgr_crop, mask_crop):
         """
@@ -1828,8 +2099,17 @@ class MangaInpainter:
         - mask_crop: قناع ثنائي [H, W] حيث > 0 هي المنطقة المراد مسحها وترميم ما تحتها
         يعيد: الصورة المرممة BGR بنقاء 100% دون أي بقايا أو ظلال لنصوص سابقة
         """
-        if not self.is_available() or img_bgr_crop is None or mask_crop is None:
+        if img_bgr_crop is None or mask_crop is None:
             return img_bgr_crop
+
+        stripe_res = self._try_periodic_stripe_inpaint(img_bgr_crop, mask_crop)
+        if stripe_res is not None:
+            return stripe_res
+
+        if not self._ensure_loaded():
+            return img_bgr_crop
+        if ai_runtime is not None:
+            ai_runtime.touch_model_holder(self)
 
         h, w = img_bgr_crop.shape[:2]
         if h < 8 or w < 8:
@@ -1856,15 +2136,30 @@ class MangaInpainter:
             res_rgb = np.clip(np.transpose(res, (1, 2, 0)) * 255.0, 0, 255).astype(np.uint8)
             res_bgr = cv2.cvtColor(res_rgb, cv2.COLOR_RGB2BGR)[:h, :w]
 
-            # استبدال مباشر للمنطقة المحددة بالقناع بنقاء 100%:
-            # نموذج LaMa ينتج حدودًا متناسقة تمامًا مع الخلفية. دمج الحواف القديم كان يعيد أطراف وسواد خطوط الحروف الأصلية
             mask_binary = (mask_crop > 20)
             blended = img_bgr_crop.copy()
             blended[mask_binary] = res_bgr[mask_binary]
             return blended
         except Exception as e:
-            print("Inpainting execution error:", e)
-            return img_bgr_crop
+            # GPU provider fallback to CPU cleanly
+            try:
+                import onnxruntime as ort
+                cpu_cnt = os.cpu_count() or 4
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = min(8, max(4, cpu_cnt - 2))
+                opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                self.session = ort.InferenceSession(self._model_path, sess_options=opts, providers=['CPUExecutionProvider'])
+                outputs = self.session.run(None, {'image': img_t, 'mask': mask_t})
+                res = outputs[0][0]
+                res_rgb = np.clip(np.transpose(res, (1, 2, 0)) * 255.0, 0, 255).astype(np.uint8)
+                res_bgr = cv2.cvtColor(res_rgb, cv2.COLOR_RGB2BGR)[:h, :w]
+                mask_binary = (mask_crop > 20)
+                blended = img_bgr_crop.copy()
+                blended[mask_binary] = res_bgr[mask_binary]
+                return blended
+            except Exception as e2:
+                print("Inpainting execution error:", e, e2)
+                return img_bgr_crop
 
 
 def detect_bubble_contour(img_bgr, seed_x, seed_y, margin_px=4, cached_ai_bubbles=None):
@@ -2328,12 +2623,41 @@ def detect_all_page_free_texts(img_bgr, margin_px=4, cached_ai_bubbles=None):
         max_s = float(seg_vals.max())
         mean_s = float(seg_vals.mean())
         conf_ov = float(np.count_nonzero(raw_m & (conf_dil[ly:ly + ch, lx:lx + cw] > 0))) / max(1, raw_px)
-        is_confirmed_text = (conf_ov >= 0.25 and max_s >= 0.55)
+        is_confirmed_text = (conf_ov >= 0.18 and max_s >= 0.45)
         is_strong_sfx = (max_s >= 0.85 and mean_s >= 0.45 and raw_px >= 120)
         if not (is_confirmed_text or is_strong_sfx):
             continue
         final_mask[labels == i] = 255
         valid_count += 1
+
+    # تمريرة مساندة سريعة للنصوص الإنجليزية الصغيرة والعناوين المتفرّقة التي قد يفوتها الكاشف الأساسي
+    try:
+        from subtitle_aligner import LatinOCROnnx
+        latin_ocr = LatinOCROnnx.get_instance()
+        lat_boxes = latin_ocr.detect_boxes_raw(img_bgr)
+        gray_ft = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
+        for x0, y0, x1, y1, txt_l, sc_l in lat_boxes:
+            if sc_l < 0.58 or not re.search(r"[A-Za-z]{2,}", txt_l):
+                continue
+            bx0, by0 = max(0, x0), max(0, y0)
+            bx1, by1 = min(w, x1), min(h, y1)
+            bw_l, bh_l = bx1 - bx0, by1 - by0
+            if bw_l < 16 or bh_l < 10 or (bw_l * bh_l) > (w * h * 0.18):
+                continue
+            in_b = float(np.count_nonzero(bubble_solid[by0:by1, bx0:bx1] > 0)) / max(1.0, float(bw_l * bh_l))
+            in_f = float(np.count_nonzero(final_mask[by0:by1, bx0:bx1] > 0)) / max(1.0, float(bw_l * bh_l))
+            if in_b > 0.35 or in_f > 0.45:
+                continue
+            sub_g = gray_ft[by0:by1, bx0:bx1]
+            # عزل ضربات الحروف الداكنة أو الفاتحة داخل الصندوق وتوسيعها بلطف
+            b_med = float(np.median(np.concatenate([sub_g[0, :], sub_g[-1, :], sub_g[:, 0], sub_g[:, -1]])))
+            stroke_m = (np.abs(sub_g.astype(np.int16) - int(round(b_med))) > 38).astype(np.uint8) * 255
+            if np.count_nonzero(stroke_m) >= 18:
+                stroke_d = cv2.dilate(stroke_m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+                final_mask[by0:by1, bx0:bx1] = cv2.bitwise_or(final_mask[by0:by1, bx0:bx1], stroke_d)
+                valid_count += 1
+    except Exception:
+        pass
 
     if valid_count == 0:
         return None, 0
@@ -4501,10 +4825,18 @@ class MangaTypesetPreviewBubbleItem(QGraphicsPolygonItem):
         act_edit_text = menu.addAction("تعديل نص هذه الفقاعة...")
         act_edit_text.triggered.connect(self.edit_text_dialog)
 
-        # فصل الفقاعة الطويلة إلى فصين (يمين / يسار)
+        # فصل الفقاعة الطويلة إلى قسمين أو 3 أو 4 أو عدد مخصّص (يمين ← يسار)
         if self.app_ref and hasattr(self.app_ref, 'split_typeset_preview_bubble') and getattr(self, 'bubble_shape', 'oval') != 'box':
-            act_split_b = menu.addAction("فصل الفقاعة (يمين / يسار)")
-            act_split_b.triggered.connect(lambda: self.app_ref.split_typeset_preview_bubble(self))
+            split_menu = menu.addMenu("فصل الفقاعة")
+            for _n_p, _lbl_p in ((2, "فصل إلى قسمين (2)"), (3, "فصل إلى 3 أقسام"), (4, "فصل إلى 4 أقسام")):
+                _a_p = split_menu.addAction(_lbl_p)
+                _a_p.triggered.connect(lambda _chk=False, n=_n_p: self.app_ref.split_typeset_preview_bubble(self, parts=n))
+            _a_custom = split_menu.addAction("عدد مخصّص...")
+            def _on_custom_split():
+                n_val, ok_n = QInputDialog.getInt(None, "فصل الفقاعة", "عدد الأقسام (من 2 إلى 10):", 3, 2, 10)
+                if ok_n:
+                    self.app_ref.split_typeset_preview_bubble(self, parts=n_val)
+            _a_custom.triggered.connect(_on_custom_split)
 
         # تطبيق نصوص الحافظة على الصفحة الحالية
         if self.app_ref and hasattr(self.app_ref, 'apply_clipboard_to_current_preview'):
@@ -7630,6 +7962,9 @@ class MangaTextItem(QGraphicsTextItem):
             self.scene().update()
 
     def mouseDoubleClickEvent(self, event):
+        if self.data_dict.get("locked"):
+            event.accept()
+            return
         if event.button() == Qt.LeftButton:
             handle = self.get_handle_at(event.pos())
             if handle is not None and (handle.startswith('rot_') or handle == 'rot_top'):
@@ -7667,6 +8002,11 @@ class MangaTextItem(QGraphicsTextItem):
             pass
 
     def mousePressEvent(self, event):
+        if self.data_dict.get("locked"):
+            if event.button() == Qt.LeftButton:
+                self.setSelected(True)
+            event.accept()
+            return
         if hasattr(self, 'scene') and self.scene():
             for v in self.scene().views():
                 w = v.window()
@@ -7718,6 +8058,9 @@ class MangaTextItem(QGraphicsTextItem):
             pass
 
     def mouseMoveEvent(self, event):
+        if self.data_dict.get("locked"):
+            event.accept()
+            return
         if self._active_handle is not None:
             cur_scene_pos = event.scenePos() if hasattr(event, 'scenePos') else self.mapToScene(event.pos())
             delta = cur_scene_pos - self._resize_start_scene_pos
@@ -7889,6 +8232,11 @@ class MangaTextItem(QGraphicsTextItem):
                 dy = self.pos().y() - prev_pos.y()
                 if abs(dx) > 1e-6 or abs(dy) > 1e-6:
                     _translate_clip_mask_of_item(self, dx, dy)
+                    sc_lnk = self.scene()
+                    if sc_lnk and hasattr(sc_lnk, 'views') and sc_lnk.views():
+                        win_lnk = sc_lnk.views()[0].window()
+                        if hasattr(win_lnk, '_sync_linked_layer_move'):
+                            win_lnk._sync_linked_layer_move(self, dx, dy)
                 for _ot, _op in other_prev.items():
                     _odx = _ot.pos().x() - _op.x()
                     _ody = _ot.pos().y() - _op.y()
@@ -8242,6 +8590,17 @@ def create_custom_tool_icon(kind, shortcut_tag="", size=QSize(36, 24), tag_color
         if kind == "size_up":
             p.drawLine(pt(9.5, 7.2), pt(9.5, 11.8))
 
+    elif kind == "quick_clean_box":
+        # مربع تحديد متقطّع بمسح وتنظيف ذكي داخل الإطار
+        p.setPen(QPen(QColor("#2dd4bf"), 1.6, Qt.DashLine))
+        p.setBrush(QBrush(QColor(45, 212, 191, 45)))
+        p.drawRoundedRect(QRectF(pt(2.6, 3.4), pt(17.4, 16.6)), 2.2, 2.2)
+        p.setPen(QPen(QColor("#fde047"), 1.4, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(pt(6.2, 13.8), pt(13.8, 6.2))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(QColor("#e879f9")))
+        p.drawEllipse(pt(14.0, 6.0), 2.1, 2.1)
+
     elif kind == "ai_region":
         # إطار متقطّع سماوي/كهرماني + نجمة ذكاء اصطناعي رباعية في الزاوية
         p.setPen(QPen(QColor("#38bdf8"), 1.5, Qt.DashLine, Qt.RoundCap))
@@ -8400,11 +8759,13 @@ class MangaCanvasView(QGraphicsView):
     text_selected = pyqtSignal(object)
     text_double_clicked = pyqtSignal(object)
     ai_region_selected = pyqtSignal(QRectF)
+    quick_clean_box_selected = pyqtSignal(QRectF, bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
-        self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
+        self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
+        self._last_cursor_overlay_rect = QRect()
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorUnderMouse)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
@@ -8466,6 +8827,10 @@ class MangaCanvasView(QGraphicsView):
 
         # أداة النص الحر السريع (T) وخطوط المحاذاة المغناطيسية
         self._free_text_mode = False
+        self._quick_clean_box_mode = False
+        self._is_drawing_quick_clean = False
+        self._quick_clean_origin = None
+        self._quick_clean_rect_item = None
         self._snap_guides_enabled = False
         self._active_snap_lines = []
 
@@ -8538,6 +8903,8 @@ class MangaCanvasView(QGraphicsView):
             self._modesty_active_lock_mask = None
             self._ai_region_mode = False
             self._is_drawing_ai_region = False
+            self._quick_clean_box_mode = False
+            self._is_drawing_quick_clean = False
             self._clone_mode = False
             self._free_text_mode = False
             if not self._is_middle_panning:
@@ -8566,6 +8933,8 @@ class MangaCanvasView(QGraphicsView):
             self._modesty_active_lock_mask = None
             self._ai_region_mode = False
             self._is_drawing_ai_region = False
+            self._quick_clean_box_mode = False
+            self._is_drawing_quick_clean = False
             self._clone_mode = False
             self._free_text_mode = False
             if not self._is_middle_panning:
@@ -8593,6 +8962,8 @@ class MangaCanvasView(QGraphicsView):
             self._modesty_active_lock_mask = None
             self._ai_region_mode = False
             self._is_drawing_ai_region = False
+            self._quick_clean_box_mode = False
+            self._is_drawing_quick_clean = False
             self._clone_mode = False
             self._free_text_mode = False
             if not self._is_middle_panning:
@@ -8614,6 +8985,8 @@ class MangaCanvasView(QGraphicsView):
             self._modesty_active_lock_mask = None
             self._ai_region_mode = False
             self._is_drawing_ai_region = False
+            self._quick_clean_box_mode = False
+            self._is_drawing_quick_clean = False
             self._clone_mode = False
             self._free_text_mode = False
             self.setDragMode(QGraphicsView.ScrollHandDrag)
@@ -8640,6 +9013,8 @@ class MangaCanvasView(QGraphicsView):
             self._modesty_active_lock_mask = None
             self._ai_region_mode = False
             self._is_drawing_ai_region = False
+            self._quick_clean_box_mode = False
+            self._is_drawing_quick_clean = False
             self._clone_mode = False
             self._free_text_mode = False
             if not self._is_middle_panning:
@@ -8671,6 +9046,8 @@ class MangaCanvasView(QGraphicsView):
             self._is_dragging_compare = False
             self._ai_region_mode = False
             self._is_drawing_ai_region = False
+            self._quick_clean_box_mode = False
+            self._is_drawing_quick_clean = False
             self._clone_mode = False
             self._free_text_mode = False
             if not self._is_middle_panning:
@@ -8704,6 +9081,7 @@ class MangaCanvasView(QGraphicsView):
             self._modesty_active_lock_mask = None
             self._clone_mode = False
             self._free_text_mode = False
+            self._quick_clean_box_mode = False
             if not self._is_middle_panning:
                 self.setDragMode(QGraphicsView.NoDrag)
         elif getattr(self, '_ai_region_rect_item', None) is not None:
@@ -8711,6 +9089,34 @@ class MangaCanvasView(QGraphicsView):
                 self._ai_region_rect_item.hide()
             except RuntimeError:
                 self._ai_region_rect_item = None
+        self.update_tool_cursor()
+        win = self.window()
+        if hasattr(win, 'sync_tool_buttons'):
+            win.sync_tool_buttons()
+
+    def set_quick_clean_box_mode(self, enabled):
+        self._quick_clean_box_mode = bool(enabled)
+        self._is_drawing_quick_clean = False
+        self._quick_clean_origin = None
+        if self._quick_clean_box_mode:
+            self._eraser_mode = False
+            self._brush_mode = False
+            self._inpaint_mode = False
+            self._pan_mode = False
+            self._compare_mode = False
+            self._is_dragging_compare = False
+            self._modesty_mode = False
+            self._modesty_active_lock_mask = None
+            self._clone_mode = False
+            self._free_text_mode = False
+            self._ai_region_mode = False
+            if not self._is_middle_panning:
+                self.setDragMode(QGraphicsView.NoDrag)
+        elif getattr(self, '_quick_clean_rect_item', None) is not None:
+            try:
+                self._quick_clean_rect_item.hide()
+            except RuntimeError:
+                self._quick_clean_rect_item = None
         self.update_tool_cursor()
         win = self.window()
         if hasattr(win, 'sync_tool_buttons'):
@@ -8742,6 +9148,8 @@ class MangaCanvasView(QGraphicsView):
             self._modesty_active_lock_mask = None
             self._ai_region_mode = False
             self._is_drawing_ai_region = False
+            self._quick_clean_box_mode = False
+            self._is_drawing_quick_clean = False
             self._free_text_mode = False
             if not self._is_middle_panning:
                 self.setDragMode(QGraphicsView.NoDrag)
@@ -8764,6 +9172,8 @@ class MangaCanvasView(QGraphicsView):
             self._modesty_active_lock_mask = None
             self._ai_region_mode = False
             self._is_drawing_ai_region = False
+            self._quick_clean_box_mode = False
+            self._is_drawing_quick_clean = False
             self._clone_mode = False
             if not self._is_middle_panning:
                 self.setDragMode(QGraphicsView.NoDrag)
@@ -8806,6 +9216,8 @@ class MangaCanvasView(QGraphicsView):
         self._modesty_active_lock_mask = None
         self._ai_region_mode = False
         self._is_drawing_ai_region = False
+        self._quick_clean_box_mode = False
+        self._is_drawing_quick_clean = False
         self._clone_mode = False
         self._is_clone_stroke = False
         self._free_text_mode = False
@@ -8854,7 +9266,7 @@ class MangaCanvasView(QGraphicsView):
             self.viewport().setCursor(Qt.SplitHCursor)
         elif getattr(self, '_free_text_mode', False):
             self.viewport().setCursor(Qt.IBeamCursor)
-        elif getattr(self, '_ai_region_mode', False):
+        elif getattr(self, '_ai_region_mode', False) or getattr(self, '_quick_clean_box_mode', False):
             self.viewport().setCursor(Qt.CrossCursor)
         elif m_mode == 'eyedropper':
             self.viewport().setCursor(Qt.CrossCursor)
@@ -9668,9 +10080,39 @@ class MangaCanvasView(QGraphicsView):
         self.update_tool_cursor()
         super().enterEvent(event)
 
+    def _update_cursor_overlay_dirty_rect(self):
+        """إبطال منطقة دائرة الفرشاة/الممحاة القديمة والجديدة فقط بدل إعادة رسم اللوحة كاملةً."""
+        old_r = getattr(self, '_last_cursor_overlay_rect', QRect())
+        new_r = QRect()
+        if getattr(self, '_cursor_scene_pos', None) is not None:
+            vp_pt = self.mapFromScene(self._cursor_scene_pos)
+            zoom_s = max(0.05, abs(self.transform().m11()))
+            rad_px = int(math.ceil(max(12.0, (float(getattr(self, '_tool_size', 30)) * 0.5 + 8.0) * zoom_s))) + 14
+            new_r = QRect(int(vp_pt.x()) - rad_px, int(vp_pt.y()) - rad_px, rad_px * 2, rad_px * 2)
+        dirty = old_r.united(new_r) if (not old_r.isNull() and not new_r.isNull()) else (new_r if not new_r.isNull() else old_r)
+        self._last_cursor_overlay_rect = new_r
+        if not dirty.isNull():
+            self.viewport().update(dirty)
+
     def viewportEvent(self, event):
-        res = super().viewportEvent(event)
         et = event.type()
+        if et == QEvent.NativeGesture:
+            try:
+                if hasattr(event, "gestureType") and event.gestureType() == Qt.ZoomNativeGesture:
+                    val = float(event.value())
+                    factor = max(0.75, min(1.35, 1.0 + val))
+                    cur_scale = max(0.01, abs(self.transform().m11()))
+                    new_scale = cur_scale * factor
+                    if 0.08 <= new_scale <= 12.0:
+                        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+                        self.scale(factor, factor)
+                        self._refresh_handle_geometries()
+                        self._update_cursor_overlay_dirty_rect()
+                    event.accept()
+                    return True
+            except Exception:
+                pass
+        res = super().viewportEvent(event)
         if et in (QEvent.Enter, QEvent.HoverMove, QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
             if getattr(self, '_pan_mode', False) or self.dragMode() == QGraphicsView.ScrollHandDrag:
                 is_closed = bool(getattr(self, '_is_pan_dragging', False) or getattr(self, '_is_middle_panning', False))
@@ -9769,6 +10211,12 @@ class MangaCanvasView(QGraphicsView):
                 event.accept()
                 return
 
+            # تبديل أداة مربع التنظيف الذكي بالزر Q أو ض
+            if not is_shift and lk == 'Q':
+                self.set_quick_clean_box_mode(not getattr(self, '_quick_clean_box_mode', False))
+                event.accept()
+                return
+
             # تبديل عرض الصفحة الأصلية (إخفاء النصوص والتنسيقات مؤقتًا) بالزر O أو خ
             if not is_shift and lk == 'O':
                 win = self.window()
@@ -9848,14 +10296,41 @@ class MangaCanvasView(QGraphicsView):
                 if event.isAccepted():
                     return
 
+        ang_y = event.angleDelta().y()
+        pix_d = event.pixelDelta()
+        if sys.platform == "darwin":
+            if event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier):
+                delta_z = pix_d.y() if not pix_d.isNull() else ang_y
+                if delta_z == 0:
+                    event.accept()
+                    return
+                step_f = 1.0 + max(-0.25, min(0.25, delta_z * (0.006 if not pix_d.isNull() else 0.0012)))
+                cur_scale = max(0.01, abs(self.transform().m11()))
+                if 0.08 <= cur_scale * step_f <= 12.0:
+                    self.scale(step_f, step_f)
+                    self._refresh_handle_geometries()
+                self._cursor_scene_pos = self.mapToScene(event.pos())
+                self._update_cursor_overlay_dirty_rect()
+                event.accept()
+                return
+            if not pix_d.isNull():
+                # تمرير ناعم بأصبعين على تراكباد ماك
+                super().wheelEvent(event)
+                return
+
+        if ang_y == 0:
+            event.accept()
+            return
         zoom_factor = 1.15
-        if event.angleDelta().y() > 0:
+        cur_scale = max(0.01, abs(self.transform().m11()))
+        if ang_y > 0 and cur_scale * zoom_factor <= 12.0:
             self.scale(zoom_factor, zoom_factor)
-        else:
+        elif ang_y < 0 and cur_scale / zoom_factor >= 0.08:
             self.scale(1.0 / zoom_factor, 1.0 / zoom_factor)
         self._refresh_handle_geometries()
         self._cursor_scene_pos = self.mapToScene(event.pos())
-        self.viewport().update()
+        self._update_cursor_overlay_dirty_rect()
+        event.accept()
 
     def _refresh_handle_geometries(self):
         """تحديث حدود ومجال التقاط المقابض عند تغير الزوم لضمان بقائها سهلة الإمساك."""
@@ -9983,6 +10458,28 @@ class MangaCanvasView(QGraphicsView):
                 self.apply_modesty_stroke(scene_pos, scene_pos)
                 event.accept()
                 return
+
+        # وضع أداة مربع التنظيف الذكي (Q): سحب مربع واحد فوق النص الفائت لتبييضه أو ترميمه تلقائيًّا
+        if getattr(self, '_quick_clean_box_mode', False) and event.button() == Qt.LeftButton and self.dragMode() != QGraphicsView.ScrollHandDrag:
+            self._is_drawing_quick_clean = True
+            self._quick_clean_origin = scene_pos
+            ri_valid = False
+            if getattr(self, '_quick_clean_rect_item', None) is not None:
+                try:
+                    ri_valid = (self._quick_clean_rect_item.scene() == self.scene())
+                except RuntimeError:
+                    ri_valid = False
+            if not ri_valid:
+                from PyQt5.QtWidgets import QGraphicsRectItem
+                self._quick_clean_rect_item = QGraphicsRectItem()
+                self._quick_clean_rect_item.setPen(QPen(QColor(45, 212, 191, 240), 2.0, Qt.DashLine))
+                self._quick_clean_rect_item.setBrush(QBrush(QColor(232, 121, 249, 40)))
+                self._quick_clean_rect_item.setZValue(9999)
+                self.scene().addItem(self._quick_clean_rect_item)
+            self._quick_clean_rect_item.setRect(QRectF(scene_pos, scene_pos))
+            self._quick_clean_rect_item.show()
+            event.accept()
+            return
 
         # وضع أداة المنطقة الذكية (A): سحب مستطيل لتحديد نطاق التنسيق النصي أو تعريب الشعار
         if getattr(self, '_ai_region_mode', False) and event.button() == Qt.LeftButton and self.dragMode() != QGraphicsView.ScrollHandDrag:
@@ -10408,6 +10905,16 @@ class MangaCanvasView(QGraphicsView):
             self._update_compare_ratio_from_scene_x(scene_pos.x())
             event.accept()
             return
+        if getattr(self, '_is_drawing_quick_clean', False) and getattr(self, '_quick_clean_rect_item', None) is not None:
+            try:
+                r_qc = QRectF(self._quick_clean_origin, scene_pos).normalized()
+                self._quick_clean_rect_item.setRect(r_qc)
+            except RuntimeError:
+                self._quick_clean_rect_item = None
+                self._is_drawing_quick_clean = False
+            event.accept()
+            return
+
         if getattr(self, '_is_drawing_ai_region', False) and getattr(self, '_ai_region_rect_item', None) is not None:
             try:
                 r_ai = QRectF(self._ai_region_origin, scene_pos).normalized()
@@ -10448,7 +10955,7 @@ class MangaCanvasView(QGraphicsView):
             return
         if self._eraser_mode or self._brush_mode or self._inpaint_mode or getattr(self, '_clone_mode', False) or getattr(self, '_modesty_mode', False) in ('brush', 'eraser'):
             self._cursor_scene_pos = scene_pos
-            self.viewport().update()
+            self._update_cursor_overlay_dirty_rect()
 
         if getattr(self, '_is_clone_stroke', False) and getattr(self, '_clone_mode', False):
             if self._clone_last_pt is not None:
@@ -10506,6 +11013,26 @@ class MangaCanvasView(QGraphicsView):
             self.viewport().update()
             event.accept()
             return
+        if getattr(self, '_is_drawing_quick_clean', False) and event.button() == Qt.LeftButton:
+            self._is_drawing_quick_clean = False
+            origin = self._quick_clean_origin
+            self._quick_clean_origin = None
+            scene_pos = self.mapToScene(event.pos())
+            if getattr(self, '_quick_clean_rect_item', None) is not None:
+                try:
+                    self._quick_clean_rect_item.hide()
+                except RuntimeError:
+                    self._quick_clean_rect_item = None
+            if origin is not None:
+                raw_r = QRectF(origin, scene_pos).normalized()
+                if self.scene() is not None:
+                    raw_r = raw_r.intersected(self.sceneRect())
+                if raw_r.width() >= 10 and raw_r.height() >= 10:
+                    force_full = bool(event.modifiers() & Qt.ShiftModifier)
+                    self.quick_clean_box_selected.emit(raw_r, force_full)
+            event.accept()
+            return
+
         if getattr(self, '_is_drawing_ai_region', False) and event.button() == Qt.LeftButton:
             self._is_drawing_ai_region = False
             origin = self._ai_region_origin
@@ -13163,6 +13690,9 @@ class MangaWatermarkPixmapItem(QGraphicsPixmapItem):
         super().hoverLeaveEvent(event)
 
     def mouseDoubleClickEvent(self, event):
+        if self.data_dict.get("locked"):
+            event.accept()
+            return
         if event.button() == Qt.LeftButton and self.isSelected():
             h = self._handle_at(event.pos())
             win = self._window_ref()
@@ -13191,6 +13721,11 @@ class MangaWatermarkPixmapItem(QGraphicsPixmapItem):
         super().mouseDoubleClickEvent(event)
 
     def mousePressEvent(self, event):
+        if self.data_dict.get("locked"):
+            if event.button() == Qt.LeftButton:
+                self.setSelected(True)
+            event.accept()
+            return
         if event.button() == Qt.LeftButton:
             self._undo_before_state = self._snapshot_state()
             self._drag_last_pos = QPointF(self.pos())
@@ -13213,6 +13748,9 @@ class MangaWatermarkPixmapItem(QGraphicsPixmapItem):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self.data_dict.get("locked"):
+            event.accept()
+            return
         if self._active_handle is not None and self._resize_orig_rect is not None and self._resize_start_scene is not None:
             h = self._active_handle
             cur_scene = event.scenePos()
@@ -13316,6 +13854,9 @@ class MangaWatermarkPixmapItem(QGraphicsPixmapItem):
             dy = float(cur_p.y() - self._drag_last_pos.y())
             if abs(dx) > 1e-4 or abs(dy) > 1e-4:
                 _translate_clip_mask_of_item(self, dx, dy)
+                win_lnk = self._window_ref()
+                if win_lnk and hasattr(win_lnk, '_sync_linked_layer_move'):
+                    win_lnk._sync_linked_layer_move(self, dx, dy)
         self._drag_last_pos = QPointF(cur_p)
         self.data_dict["x"] = float(cur_p.x())
         self.data_dict["y"] = float(cur_p.y())
@@ -21313,7 +21854,10 @@ class SubtitleAlignmentDialog(QDialog):
         act_suggest = None
         act_clear = None
         act_restore_auto = None
-        act_split_compound = None
+        act_split_compound_2 = None
+        act_split_compound_3 = None
+        act_split_compound_4 = None
+        act_split_compound_custom = None
         act_unsplit_compound = None
         act_send_manual = None
         act_delete_anime_row = None
@@ -21351,12 +21895,15 @@ class SubtitleAlignmentDialog(QDialog):
                     act_restore_auto = menu.addAction(svg_icon("refresh", "#81c784", 14), lbl_rest)
                 if ar_txt_val:
                     act_clear = menu.addAction(svg_icon("x", "#fca5a5", 14), "تفريغ النص")
+                if r.get('bubble_shape') != 'box':
+                    menu.addSeparator()
+                    split_sub = menu.addMenu(svg_icon("scissors", "#80cbc4", 14), "تقسيم الفقاعة")
+                    act_split_compound_2 = split_sub.addAction("تقسيم إلى قسمين (2)")
+                    act_split_compound_3 = split_sub.addAction("تقسيم إلى 3 أقسام")
+                    act_split_compound_4 = split_sub.addAction("تقسيم إلى 4 أقسام")
+                    act_split_compound_custom = split_sub.addAction("تقسيم إلى عدد مخصّص...")
                 if r.get('is_compound_lobe'):
-                    menu.addSeparator()
-                    act_unsplit_compound = menu.addAction(svg_icon("refresh", "#90caf9", 14), "إلغاء التقسيم ودمج الفصين")
-                elif r.get('bubble_shape') != 'box':
-                    menu.addSeparator()
-                    act_split_compound = menu.addAction(svg_icon("scissors", "#80cbc4", 14), "تقسيم الفقاعة (يمين / يسار)")
+                    act_unsplit_compound = menu.addAction(svg_icon("refresh", "#90caf9", 14), "إلغاء التقسيم ودمج الأقسام")
 
         bridge_menu_actions = (
             creator_bridge.populate_alignment_context_menu(self, menu, sel_rows)
@@ -21521,8 +22068,16 @@ class SubtitleAlignmentDialog(QDialog):
                     )
                 self._update_stats_summary()
                 self._save_alignment_cache()
-            elif action == act_split_compound:
-                self.split_compound_bubble_row(row)
+            elif action == act_split_compound_2:
+                self.split_compound_bubble_row(row, parts=2)
+            elif action == act_split_compound_3:
+                self.split_compound_bubble_row(row, parts=3)
+            elif action == act_split_compound_4:
+                self.split_compound_bubble_row(row, parts=4)
+            elif action == act_split_compound_custom:
+                n_val, ok_n = QInputDialog.getInt(self, "تقسيم الفقاعة", "عدد الأقسام (من 2 إلى 10):", 3, 2, 10)
+                if ok_n:
+                    self.split_compound_bubble_row(row, parts=n_val)
             elif action == act_unsplit_compound:
                 self.unsplit_compound_bubble_row(row)
 
@@ -21621,10 +22176,47 @@ class SubtitleAlignmentDialog(QDialog):
                 max(24.0, float(new_bh - 2.0 * pad_h)),
             ]
 
-    def split_compound_bubble_row(self, row):
-        """تقسيم فقاعة مركبة أفقيًا عند الثلمة الذيلية إلى فص أيمن وفص أيسر"""
+    def _detect_n_split_xs(self, img, bx, by, bw, bh, parts=2):
+        """إرجاع parts-1 مواضع فصل أفقية مرتّبة تصاعديًّا داخل [0, bw] عبر رصد الثلم/الوديان أو التوزيع المتساوي."""
+        parts = max(2, min(10, int(parts or 2)))
+        if parts == 2:
+            sx = self._detect_bottom_notch_split(img, bx, by, bw, bh)
+            return [int(sx) if (sx is not None and 20 <= sx <= bw - 20) else int(bw * 0.50)]
+        h_img, w_img = img.shape[:2]
+        y1, y2 = max(0, int(by)), min(h_img, int(by + bh))
+        x1, x2 = max(0, int(bx)), min(w_img, int(bx + bw))
+        roi = img[y1:y2, x1:x2]
+        col_heights = None
+        if roi.size > 0 and bw >= 40 and bh >= 24:
+            gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if len(roi.shape) == 3 else roi
+            _, thresh = cv2.threshold(gray, 220, 255, cv2.THRESH_BINARY)
+            ch = (thresh == 255).sum(axis=0).astype(np.float32)
+            k_s = max(3, min(11, (len(ch) // 24) | 1))
+            col_heights = cv2.GaussianBlur(ch.reshape(1, -1), (k_s, 1), 0).ravel()
+        cuts = []
+        min_gap = max(18, int(bw * 0.45 / parts))
+        for k in range(1, parts):
+            exp_x = bw * (k / float(parts))
+            chosen = int(round(exp_x))
+            if col_heights is not None and len(col_heights) > 10:
+                win_half = max(10, int(bw * 0.32 / parts))
+                lo = max(min_gap if k == 1 else cuts[-1] + min_gap, int(exp_x - win_half))
+                hi = min(int(len(col_heights) - min_gap), int(exp_x + win_half))
+                if hi > lo + 2:
+                    sub_h = col_heights[lo:hi]
+                    v_off = int(np.argmin(sub_h))
+                    if float(sub_h[v_off]) < float(np.median(col_heights)) * 0.96:
+                        chosen = lo + v_off
+            if cuts and chosen <= cuts[-1] + 12:
+                chosen = min(int(bw) - 12, cuts[-1] + max(14, int(bw / parts)))
+            cuts.append(max(12, min(int(bw) - 12, chosen)))
+        return cuts
+
+    def split_compound_bubble_row(self, row, parts=2):
+        """تقسيم فقاعة مركبة أفقيًا إلى عدد parts من الأقسام (من 2 إلى 10) بترتيب القراءة من اليمين إلى اليسار."""
         if not (0 <= row < len(self.alignment_results)):
             return
+        parts = max(2, min(10, int(parts or 2)))
         r = self.alignment_results[row]
         if r.get('bubble_shape') == 'box':
             QMessageBox.warning(self, "تنبيه", "لا يمكن تقسيم صناديق الراوي المستطيلة.")
@@ -21642,92 +22234,74 @@ class SubtitleAlignmentDialog(QDialog):
 
         import copy
         before_results = copy.deepcopy(self.alignment_results)
-        orig_snapshot = dict(r)
+        orig_snapshot = dict(r.get('_orig_compound_rec') or r)
+        group_id = r.get('_split_group_id') or f"grp_{id(r)}_{row}_{parts}"
         bbox = r.get('bbox', [0, 0, 80, 80])
         bx, by, bw, bh = [int(v) for v in bbox]
 
-        # كشف الثلمة الذيلية الصاعدة من الحافة السفلية
-        split_x = self._detect_bottom_notch_split(img, bx, by, bw, bh)
-        if split_x is None:
-            split_x = int(bw * 0.55)
+        cut_xs = self._detect_n_split_xs(img, bx, by, bw, bh, parts=parts)
+        bounds_x = [0] + cut_xs + [bw]
+        # ترتيب شرائح المانغا من اليمين إلى اليسار
+        slices_rtl = []
+        for idx_s in range(len(bounds_x) - 2, -1, -1):
+            x_start = bounds_x[idx_s]
+            x_end = bounds_x[idx_s + 1]
+            slices_rtl.append((bx + x_start, max(20, x_end - x_start), idx_s == 0, idx_s == len(bounds_x) - 2))
 
         full_ar = (r.get('anime_ar') or '').strip()
-        part_r_ar, part_l_ar = self._split_arabic_dialogue_smart(full_ar, r)
-
-        # حساب الصناديق الهندسية وقص المضلع الحقيقي لكل فص على حدة
-        # الفص الأيمن (من خط الفصل split_x إلى نهاية العرض bw)
-        w_right = max(24, bw - split_x)
-        bx_right = bx + split_x
-        raw_bbox_right = [bx_right, by, w_right, bh]
-        poly_right, tight_r = _clip_poly_pts_to_bbox(r.get('poly_pts'), raw_bbox_right, pad_left=1, pad_right=0)
-        if tight_r and tight_r[2] >= 20 and tight_r[3] >= 20:
-            bbox_right = [bx_right, int(tight_r[1]), w_right, int(tight_r[3])]
+        if parts == 2:
+            p_r, p_l = self._split_arabic_dialogue_smart(full_ar, r)
+            ar_parts = [p_r, p_l]
         else:
-            bbox_right = raw_bbox_right
-        pad_r_w = max(4.0, bbox_right[2] * 0.08)
-        pad_r_h = max(4.0, bbox_right[3] * 0.08)
-        box_rect_right = [
-            float(bbox_right[0] + pad_r_w),
-            float(bbox_right[1] + pad_r_h),
-            max(24.0, float(bbox_right[2] - 2.0 * pad_r_w)),
-            max(24.0, float(bbox_right[3] - 2.0 * pad_r_h))
-        ]
+            ar_parts = MutarrisApp._split_arabic_text_n_parts(full_ar, parts)
 
-        # الفص الأيسر (من بداية الفقاعة bx إلى خط الفصل split_x)
-        w_left = max(24, split_x)
-        bx_left = bx
-        raw_bbox_left = [bx_left, by, w_left, bh]
-        poly_left, tight_l = _clip_poly_pts_to_bbox(r.get('poly_pts'), raw_bbox_left, pad_left=0, pad_right=1)
-        if tight_l and tight_l[2] >= 20 and tight_l[3] >= 20:
-            bbox_left = [bx_left, int(tight_l[1]), w_left, int(tight_l[3])]
-        else:
-            bbox_left = raw_bbox_left
-        pad_l_w = max(4.0, bbox_left[2] * 0.08)
-        pad_l_h = max(4.0, bbox_left[3] * 0.08)
-        box_rect_left = [
-            float(bbox_left[0] + pad_l_w),
-            float(bbox_left[1] + pad_l_h),
-            max(24.0, float(bbox_left[2] - 2.0 * pad_l_w)),
-            max(24.0, float(bbox_left[3] - 2.0 * pad_l_h))
-        ]
-
-        orig_b_idx = r.get('bubble_idx', row + 1)
+        orig_b_idx = orig_snapshot.get('bubble_idx', r.get('bubble_idx', row + 1))
         try:
             b_num = int(str(orig_b_idx).split()[0])
-            lbl_right = f"{b_num} (يمين)"
-            lbl_left = f"{b_num} (يسار)"
+            base_lbl = str(b_num)
         except Exception:
-            lbl_right = f"{orig_b_idx}A"
-            lbl_left = f"{orig_b_idx}B"
+            base_lbl = str(orig_b_idx)
 
-        rec_right = dict(r)
-        rec_right['bbox'] = bbox_right
-        rec_right['box_rect'] = box_rect_right
-        rec_right['poly_pts'] = poly_right
-        rec_right.pop('bubble_poly', None)
-        rec_right.pop('core_center', None)
-        rec_right['anime_ar'] = part_r_ar
-        rec_right['bubble_idx'] = lbl_right
-        rec_right['is_compound_lobe'] = True
-        rec_right['user_split'] = True
-        rec_right['_orig_compound_rec'] = orig_snapshot
-        rec_right['_lobe_side'] = 'right'
+        new_recs = []
+        for s_i, (s_bx, s_bw, is_leftmost, is_rightmost) in enumerate(slices_rtl):
+            raw_bb = [s_bx, by, s_bw, bh]
+            pad_l = 0 if is_leftmost else 1
+            pad_r = 0 if is_rightmost else 1
+            poly_p, tight_bb = _clip_poly_pts_to_bbox(r.get('poly_pts'), raw_bb, pad_left=pad_l, pad_right=pad_r)
+            if tight_bb and tight_bb[2] >= 16 and tight_bb[3] >= 16:
+                bb_final = [s_bx, int(tight_bb[1]), s_bw, int(tight_bb[3])]
+            else:
+                bb_final = raw_bb
+            pw = max(4.0, bb_final[2] * 0.08)
+            ph = max(4.0, bb_final[3] * 0.08)
+            br_final = [
+                float(bb_final[0] + pw),
+                float(bb_final[1] + ph),
+                max(20.0, float(bb_final[2] - 2.0 * pw)),
+                max(20.0, float(bb_final[3] - 2.0 * ph)),
+            ]
+            if parts == 2:
+                lbl = f"{base_lbl} (يمين)" if s_i == 0 else f"{base_lbl} (يسار)"
+                side_tag = 'right' if s_i == 0 else 'left'
+            else:
+                lbl = f"{base_lbl} ({s_i + 1}/{parts})"
+                side_tag = f"p{s_i + 1}"
+            rec_s = dict(r)
+            rec_s['bbox'] = bb_final
+            rec_s['box_rect'] = br_final
+            rec_s['poly_pts'] = poly_p
+            rec_s.pop('bubble_poly', None)
+            rec_s.pop('core_center', None)
+            rec_s['anime_ar'] = ar_parts[s_i] if s_i < len(ar_parts) else ""
+            rec_s['bubble_idx'] = lbl
+            rec_s['is_compound_lobe'] = True
+            rec_s['user_split'] = True
+            rec_s['_orig_compound_rec'] = orig_snapshot
+            rec_s['_split_group_id'] = group_id
+            rec_s['_lobe_side'] = side_tag
+            new_recs.append(rec_s)
 
-        rec_left = dict(r)
-        rec_left['bbox'] = bbox_left
-        rec_left['box_rect'] = box_rect_left
-        rec_left['poly_pts'] = poly_left
-        rec_left.pop('bubble_poly', None)
-        rec_left.pop('core_center', None)
-        rec_left['anime_ar'] = part_l_ar
-        rec_left['bubble_idx'] = lbl_left
-        rec_left['is_compound_lobe'] = True
-        rec_left['user_split'] = True
-        rec_left['_orig_compound_rec'] = orig_snapshot
-        rec_left['_lobe_side'] = 'left'
-
-        self.alignment_results[row] = rec_right
-        self.alignment_results.insert(row + 1, rec_left)
+        self.alignment_results[row:row + 1] = new_recs
         after_results = copy.deepcopy(self.alignment_results)
 
         self._populate_table()
@@ -21739,17 +22313,17 @@ class SubtitleAlignmentDialog(QDialog):
             after_results,
             focus_before=row,
             focus_after=row,
-            desc="تقسيم فقاعة في جدول المطابقة"
+            desc=f"تقسيم فقاعة إلى {parts} أقسام في جدول المطابقة"
         )
 
         self._select_table_row(row, clear=True)
         self._on_cell_clicked(row, 0)
         self.main_window.status_bar.showMessage(
-            "قُسّمت الفقاعة إلى فص أيمن وفص أيسر عند الثلمة الذيلية.", 4500
+            f"قُسّمت الفقاعة إلى {parts} أقسام (مرتّبة من اليمين إلى اليسار).", 4500
         )
 
     def unsplit_compound_bubble_row(self, row):
-        """إلغاء التقسيم واستعادة الفقاعة المركبة الأصلية"""
+        """إلغاء التقسيم واستعادة الفقاعة المركبة الأصلية (يدعم التقسيم الثنائي والمتعدد 3/4+)."""
         import copy
         if not (0 <= row < len(self.alignment_results)):
             return
@@ -21760,21 +22334,31 @@ class SubtitleAlignmentDialog(QDialog):
 
         before_results = copy.deepcopy(self.alignment_results)
         changed = False
-        side = r.get('_lobe_side', 'right')
         target_row = row
-        if side == 'right' and row + 1 < len(self.alignment_results):
-            next_r = self.alignment_results[row + 1]
-            if next_r.get('is_compound_lobe') and next_r.get('_lobe_side') == 'left':
-                self.alignment_results[row] = orig_rec
-                self.alignment_results.pop(row + 1)
+        grp_id = r.get('_split_group_id')
+        if grp_id:
+            idxs = [i for i, rec in enumerate(self.alignment_results) if rec.get('_split_group_id') == grp_id]
+            if idxs:
+                target_row = idxs[0]
+                self.alignment_results[target_row] = orig_rec
+                for rem_i in reversed(idxs[1:]):
+                    self.alignment_results.pop(rem_i)
                 changed = True
-        elif side == 'left' and row - 1 >= 0:
-            prev_r = self.alignment_results[row - 1]
-            if prev_r.get('is_compound_lobe') and prev_r.get('_lobe_side') == 'right':
-                self.alignment_results[row - 1] = orig_rec
-                self.alignment_results.pop(row)
-                target_row = row - 1
-                changed = True
+        if not changed:
+            side = r.get('_lobe_side', 'right')
+            if side == 'right' and row + 1 < len(self.alignment_results):
+                next_r = self.alignment_results[row + 1]
+                if next_r.get('is_compound_lobe') and next_r.get('_lobe_side') == 'left':
+                    self.alignment_results[row] = orig_rec
+                    self.alignment_results.pop(row + 1)
+                    changed = True
+            elif side == 'left' and row - 1 >= 0:
+                prev_r = self.alignment_results[row - 1]
+                if prev_r.get('is_compound_lobe') and prev_r.get('_lobe_side') == 'right':
+                    self.alignment_results[row - 1] = orig_rec
+                    self.alignment_results.pop(row)
+                    target_row = row - 1
+                    changed = True
 
         self._populate_table()
         self._update_stats_summary()
@@ -22957,6 +23541,13 @@ class MutarrisApp(QMainWindow):
         self._session_timer.setSingleShot(True)
         self._session_timer.timeout.connect(self.save_session)
 
+        # مؤقت تفريغ نماذج الذكاء الاصطناعي الخاملة تلقائيًّا لتخفيف استهلاك الذاكرة (مفيد جدًّا لأجهزة 8GB رام)
+        self._idle_unload_timer = QTimer(self)
+        self._idle_unload_timer.setInterval(60000)
+        if ai_runtime is not None:
+            self._idle_unload_timer.timeout.connect(lambda: ai_runtime.unload_idle_models(force=False))
+            self._idle_unload_timer.start()
+
         self._setup_ui()
         self._setup_shortcuts()
         self._apply_dark_theme()
@@ -23535,7 +24126,13 @@ class MutarrisApp(QMainWindow):
         self.list_widget.itemSelectionChanged.connect(self.update_preview_buttons_state)
         self.list_widget.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list_widget.customContextMenuRequested.connect(self.show_image_list_context_menu)
-        images_page_layout.addWidget(self.list_widget, 1)
+
+        # حاوية علوية لقائمة الصفحات + قسم «الطبقات» القابل للطيّ والفتح أسفلها داخل مقسّم عمودي
+        pages_top_container = QWidget()
+        pages_top_layout = QVBoxLayout(pages_top_container)
+        pages_top_layout.setContentsMargins(0, 0, 0, 0)
+        pages_top_layout.setSpacing(6)
+        pages_top_layout.addWidget(self.list_widget, 1)
 
         # أزرار إدارة قائمة الصور (إزالة، تفريغ)
         img_actions_row = QHBoxLayout()
@@ -23567,7 +24164,128 @@ class MutarrisApp(QMainWindow):
 
         img_actions_row.addWidget(btn_remove_img, 1)
         img_actions_row.addWidget(btn_clear_list, 1)
-        images_page_layout.addLayout(img_actions_row)
+        pages_top_layout.addLayout(img_actions_row)
+
+        # قسم «الطبقات» أسفل قائمة الصفحات (قابل للطيّ بسهم)
+        self._layers_panel_expanded = False
+        self._syncing_layers_ui = False
+        self._syncing_linked_layers = False
+        self._layer_row_refs = []
+
+        self.layers_panel_container = QFrame()
+        self.layers_panel_container.setObjectName("layersPanelContainer")
+        self.layers_panel_container.setStyleSheet("""
+            #layersPanelContainer {
+                background-color: #161923;
+                border: 1px solid #2b3245;
+                border-radius: 6px;
+            }
+        """)
+        ly_root = QVBoxLayout(self.layers_panel_container)
+        ly_root.setContentsMargins(4, 4, 4, 4)
+        ly_root.setSpacing(4)
+
+        self.btn_layers_toggle = QPushButton("▸ الطبقات (0)")
+        self.btn_layers_toggle.setIcon(svg_icon("layers", "#7dd3fc", 13))
+        self.btn_layers_toggle.setIconSize(QSize(13, 13))
+        self.btn_layers_toggle.setFixedHeight(26)
+        self.btn_layers_toggle.setLayoutDirection(Qt.RightToLeft)
+        self.btn_layers_toggle.setStyleSheet("""
+            QPushButton {
+                background-color: #1d2434;
+                color: #e2e8f0;
+                border: 1px solid #334155;
+                border-radius: 4px;
+                padding: 0 8px;
+                font-size: 11px;
+                font-weight: 700;
+                text-align: right;
+            }
+            QPushButton:hover { background-color: #263147; border-color: #7dd3fc; }
+        """)
+        self.btn_layers_toggle.setToolTip("إظهار أو إخفاء قائمة طبقات الصفحة الحالية (النصوص، الصور المضافة، وشعار الفريق)")
+        self.btn_layers_toggle.clicked.connect(self._toggle_layers_panel)
+        ly_root.addWidget(self.btn_layers_toggle)
+
+        self.layers_body = QWidget()
+        ly_body_l = QVBoxLayout(self.layers_body)
+        ly_body_l.setContentsMargins(0, 0, 0, 0)
+        ly_body_l.setSpacing(4)
+
+        ly_btns = QHBoxLayout()
+        ly_btns.setSpacing(3)
+        self.btn_layer_link = QPushButton("ربط")
+        self.btn_layer_link.setIcon(svg_icon("link", "#93c5fd", 12))
+        self.btn_layer_link.setIconSize(QSize(12, 12))
+        self.btn_layer_link.setFixedHeight(22)
+        self.btn_layer_link.setToolTip("ربط الطبقتين المحددتين (أو أكثر) لتحريكهما معًا، أو فك الربط إن كانت واحدةً مرتبطةً محددة")
+        set_widget_variant(self.btn_layer_link, "secondary")
+        self.btn_layer_link.clicked.connect(self._toggle_link_selected_layers)
+
+        self.btn_layer_up = QPushButton("")
+        self.btn_layer_up.setIcon(svg_icon("arrow-up", "#cbd5e1", 12))
+        self.btn_layer_up.setIconSize(QSize(12, 12))
+        self.btn_layer_up.setFixedSize(24, 22)
+        self.btn_layer_up.setToolTip("تقديم الطبقة للأمام")
+        set_widget_variant(self.btn_layer_up, "secondary")
+        self.btn_layer_up.clicked.connect(lambda: self._move_selected_layer_z(1))
+
+        self.btn_layer_down = QPushButton("")
+        self.btn_layer_down.setIcon(svg_icon("arrow-down", "#cbd5e1", 12))
+        self.btn_layer_down.setIconSize(QSize(12, 12))
+        self.btn_layer_down.setFixedSize(24, 22)
+        self.btn_layer_down.setToolTip("إرجاع الطبقة للخلف")
+        set_widget_variant(self.btn_layer_down, "secondary")
+        self.btn_layer_down.clicked.connect(lambda: self._move_selected_layer_z(-1))
+
+        self.btn_layer_del = QPushButton("")
+        self.btn_layer_del.setIcon(svg_icon("trash", "#fca5a5", 12))
+        self.btn_layer_del.setIconSize(QSize(12, 12))
+        self.btn_layer_del.setFixedSize(24, 22)
+        self.btn_layer_del.setToolTip("حذف الطبقات المحددة")
+        set_widget_variant(self.btn_layer_del, "danger-ghost")
+        self.btn_layer_del.clicked.connect(self._delete_selected_layers)
+
+        ly_btns.addWidget(self.btn_layer_link, 1)
+        ly_btns.addWidget(self.btn_layer_up)
+        ly_btns.addWidget(self.btn_layer_down)
+        ly_btns.addWidget(self.btn_layer_del)
+        ly_body_l.addLayout(ly_btns)
+
+        self.layers_list_widget = QListWidget()
+        self.layers_list_widget.setLayoutDirection(Qt.RightToLeft)
+        self.layers_list_widget.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.layers_list_widget.setMinimumHeight(90)
+        self.layers_list_widget.setStyleSheet("""
+            QListWidget {
+                background-color: #11141c;
+                border: 1px solid #262c3d;
+                border-radius: 4px;
+                padding: 2px;
+            }
+            QListWidget::item {
+                padding: 1px;
+                border-radius: 4px;
+                margin-bottom: 1px;
+            }
+            QListWidget::item:selected {
+                background-color: rgba(37, 99, 235, 0.35);
+                border: 1px solid #3b82f6;
+            }
+        """)
+        self.layers_list_widget.itemSelectionChanged.connect(self._on_layers_selection_changed)
+        ly_body_l.addWidget(self.layers_list_widget, 1)
+        self.layers_body.setVisible(False)
+        ly_root.addWidget(self.layers_body, 1)
+
+        self.left_pages_layers_splitter = QSplitter(Qt.Vertical)
+        self.left_pages_layers_splitter.setChildrenCollapsible(False)
+        self.left_pages_layers_splitter.addWidget(pages_top_container)
+        self.left_pages_layers_splitter.addWidget(self.layers_panel_container)
+        self.left_pages_layers_splitter.setStretchFactor(0, 1)
+        self.left_pages_layers_splitter.setStretchFactor(1, 0)
+        self.layers_panel_container.setMaximumHeight(36)
+        images_page_layout.addWidget(self.left_pages_layers_splitter, 1)
 
         # الصفحة 1: متصفح فصول مجلد المانغا
         chapters_page = QWidget()
@@ -24604,9 +25322,13 @@ class MutarrisApp(QMainWindow):
         self.btn_split_bubble.setIcon(svg_icon("scissors", "#80cbc4", 12))
         self.btn_split_bubble.setIconSize(QSize(12, 12))
         self.btn_split_bubble.setFixedHeight(24)
-        self.btn_split_bubble.setToolTip("فصل الفقاعة المحددة إلى فصّين مستقلين (يمين / يسار) مع تقسيم النص تلقائيًّا (يدعم Ctrl+Z)")
+        self.btn_split_bubble.setToolTip("انقر للفصل إلى قسمين (يمين / يسار)، أو انقر بالزر الأيمن / Shift+نقر للفصل إلى 3 أو 4 أقسام أو عدد مخصّص (يدعم Ctrl+Z)")
         set_widget_variant(self.btn_split_bubble, "secondary")
-        self.btn_split_bubble.clicked.connect(self.split_selected_text_bubble)
+        self.btn_split_bubble.clicked.connect(
+            lambda: self.split_selected_text_bubble(prompt_parts=bool(QApplication.keyboardModifiers() & Qt.ShiftModifier))
+        )
+        self.btn_split_bubble.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.btn_split_bubble.customContextMenuRequested.connect(self._show_split_bubble_button_menu)
         row_text_actions.addWidget(self.btn_split_bubble, 1)
 
         self.btn_copy_format = QPushButton("")
@@ -24867,7 +25589,7 @@ class MutarrisApp(QMainWindow):
         self.btn_adv_team_pack.clicked.connect(self.open_team_pack_dialog)
         at_layout.addWidget(self.btn_adv_team_pack)
 
-        cur_ver_lbl = updater.get_current_version() if updater is not None else "1.0.12"
+        cur_ver_lbl = updater.get_current_version() if updater is not None else "1.0.13"
         self.btn_adv_check_updates = QPushButton("التحقق من التحديثات")
         self.btn_adv_check_updates.setIcon(svg_icon("download", "#86efac", 13))
         self.btn_adv_check_updates.setIconSize(QSize(13, 13))
@@ -24918,6 +25640,60 @@ class MutarrisApp(QMainWindow):
         api_c_layout.addWidget(self.btn_open_api_cfg_tab3)
         self._refresh_api_cfg_summary_label()
         set_layout.addWidget(api_cfg_box)
+
+        # بطاقة الأداء وتسريع كرت الشاشة وإدارة الذاكرة (لأجهزة 8GB رام والأجهزة المتوسطة)
+        perf_box = QFrame()
+        perf_box.setObjectName("perf_cfg_box")
+        perf_box.setProperty("card", True)
+        perf_box.setProperty("cardAccent", "teal")
+        perf_l = QVBoxLayout(perf_box)
+        perf_l.setContentsMargins(8, 8, 8, 8)
+        perf_l.setSpacing(6)
+
+        perf_title = QLabel("الأداء وكرت الشاشة والذاكرة")
+        perf_title.setProperty("role", "section-title")
+        perf_l.addWidget(perf_title)
+
+        gpu_row = QHBoxLayout()
+        gpu_row.setSpacing(6)
+        gpu_lbl = QLabel("التسريع:")
+        gpu_lbl.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        self.cmb_gpu_mode = QComboBox()
+        self.cmb_gpu_mode.addItem("تلقائي (كرت الشاشة إن توفّر)", "auto")
+        self.cmb_gpu_mode.addItem("المعالج فقط (CPU)", "cpu")
+        self.cmb_gpu_mode.setFixedHeight(26)
+        if ai_runtime is not None:
+            _gm = ai_runtime.get_gpu_mode()
+            _g_idx = self.cmb_gpu_mode.findData(_gm)
+            if _g_idx >= 0:
+                self.cmb_gpu_mode.setCurrentIndex(_g_idx)
+        self.cmb_gpu_mode.currentIndexChanged.connect(self._on_gpu_mode_changed)
+        gpu_row.addWidget(gpu_lbl)
+        gpu_row.addWidget(self.cmb_gpu_mode, 1)
+        perf_l.addLayout(gpu_row)
+
+        self.lbl_gpu_active_status = QLabel(
+            f"الوضع النشط: {ai_runtime.get_acceleration_status_label()}" if ai_runtime is not None else "الوضع النشط: المعالج (CPU)"
+        )
+        self.lbl_gpu_active_status.setStyleSheet("color: #7dd3fc; font-size: 11px;")
+        perf_l.addWidget(self.lbl_gpu_active_status)
+
+        self.cb_auto_unload_models = QCheckBox("تفريغ النماذج الخاملة تلقائيًّا (لتوفير الرام)")
+        self.cb_auto_unload_models.setChecked(ai_runtime.is_auto_unload_enabled() if ai_runtime is not None else True)
+        self.cb_auto_unload_models.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        self.cb_auto_unload_models.toggled.connect(self._on_auto_unload_toggled)
+        perf_l.addWidget(self.cb_auto_unload_models)
+
+        self.btn_unload_models_now = QPushButton("تفريغ الذاكرة الآن")
+        self.btn_unload_models_now.setIcon(svg_icon("refresh", "#99f6e4", 13))
+        self.btn_unload_models_now.setIconSize(QSize(13, 13))
+        self.btn_unload_models_now.setFixedHeight(26)
+        set_widget_variant(self.btn_unload_models_now, "secondary")
+        self.btn_unload_models_now.setToolTip("تفريغ نماذج الذكاء الاصطناعي من الرام فورًا (تُحمّل تلقائيًّا عند الحاجة)")
+        self.btn_unload_models_now.clicked.connect(self._unload_models_now)
+        perf_l.addWidget(self.btn_unload_models_now)
+
+        set_layout.addWidget(perf_box)
 
         # بطاقة بروفايلات الخطوط الدائمة وذاكرة الأسلوب (في الأسفل حسب الأولوية)
         set_layout.addWidget(font_prof_box)
@@ -25288,13 +26064,33 @@ class MutarrisApp(QMainWindow):
         self.btn_inpaint_canvas.setToolTip("أداة الترميم الذكي المباشر (R / ق): اسحب فوق أي نص مرسوم فوق الرسم لترميمه ومسحه فورًا")
         self.btn_inpaint_canvas.toggled.connect(lambda chk: self.view.set_inpaint_mode(chk))
 
+        self.btn_quick_clean_box_canvas = QPushButton()
+        self.btn_quick_clean_box_canvas.setCheckable(True)
+        self.btn_quick_clean_box_canvas.setIcon(create_custom_tool_icon("quick_clean_box", "Q", QSize(36, 24), "#2dd4bf"))
+        self.btn_quick_clean_box_canvas.setIconSize(QSize(36, 24))
+        self.btn_quick_clean_box_canvas.setFixedSize(36, 30)
+        self.btn_quick_clean_box_canvas.setStyleSheet("""
+            QPushButton {
+                background-color: #16292a;
+                border: 1px solid #0f766e;
+                border-radius: 5px;
+                padding: 0;
+            }
+            QPushButton:hover { background-color: #1f3b3c; border-color: #2dd4bf; }
+            QPushButton:checked { background-color: #0d9488; border: 1.5px solid #fde047; }
+        """)
+        self.btn_quick_clean_box_canvas.setToolTip("مربع تنظيف ذكي (Q / ض): اسحب مربعًا فوق أي نص فائت فيلتقطه ويبيّضه أو يرمّمه فورًا (Shift لترميم كامل المربع)")
+        self.btn_quick_clean_box_canvas.toggled.connect(lambda chk: self.view.set_quick_clean_box_mode(chk))
+
         inpaint_grp_l.addWidget(self.btn_inpaint_brush_canvas)
         inpaint_grp_l.addWidget(self.btn_inpaint_eraser_canvas)
         inpaint_grp_l.addWidget(self.btn_inpaint_canvas)
+        inpaint_grp_l.addWidget(self.btn_quick_clean_box_canvas)
         self._toolbar_tool_widgets.update({
             "inpaint_brush": self.btn_inpaint_brush_canvas,
             "inpaint_eraser": self.btn_inpaint_eraser_canvas,
             "inpaint_direct": self.btn_inpaint_canvas,
+            "quick_clean_box": self.btn_quick_clean_box_canvas,
         })
         inpaint_grp.setParent(None)
         inpaint_grp.deleteLater()
@@ -25989,6 +26785,7 @@ class MutarrisApp(QMainWindow):
         self.view = MangaCanvasView(self.scene)
         self.view.bubble_clicked.connect(self.handle_bubble_click)
         self.view.ai_region_selected.connect(self.open_ai_region_tool_for_rect)
+        self.view.quick_clean_box_selected.connect(self.apply_quick_clean_box)
         self.view.typeset_clicked.connect(self.handle_typeset_click)
         self.view.manual_shape_drawn.connect(self.handle_manual_shape)
         self.view.shape_selected.connect(self.handle_shape_selected)
@@ -29164,6 +29961,8 @@ class MutarrisApp(QMainWindow):
         self.update_preview_buttons_state()
         if hasattr(self, 'update_undo_redo_buttons_state'):
             self.update_undo_redo_buttons_state()
+        if hasattr(self, 'refresh_layers_panel'):
+            self.refresh_layers_panel()
         self._update_chapter_browser_ui(mode="images")
         self._update_window_title()
         self.queue_session_save()
@@ -29705,6 +30504,8 @@ class MutarrisApp(QMainWindow):
         self.update_preview_buttons_state()
         if hasattr(self, 'update_undo_redo_buttons_state'):
             self.update_undo_redo_buttons_state()
+        if hasattr(self, 'refresh_layers_panel'):
+            self.refresh_layers_panel()
         self._update_chapter_browser_ui(mode="images")
         self._update_window_title()
         self._refresh_manga_chapters_list()
@@ -30255,6 +31056,8 @@ class MutarrisApp(QMainWindow):
             self.save_current_project(show_msg=False, fallback_dir=target_ch_dir)
         if hasattr(self, 'update_undo_redo_buttons_state'):
             self.update_undo_redo_buttons_state()
+        if hasattr(self, 'refresh_layers_panel'):
+            self.refresh_layers_panel()
         if deleted_count == 1:
             self.status_bar.showMessage("أُزيلت الصفحة المحددة من الفصل (Ctrl+Z للتراجع).", 3000)
         elif deleted_count > 1:
@@ -30633,6 +31436,8 @@ class MutarrisApp(QMainWindow):
             self.restore_free_text_preview_for_current_page()
         if hasattr(self, 'update_undo_redo_buttons_state'):
             self.update_undo_redo_buttons_state()
+        if hasattr(self, 'refresh_layers_panel'):
+            self.refresh_layers_panel()
 
     # --- إدارة طبقات المعاينة والتبييض النقطية السلسة ---
 
@@ -31190,6 +31995,8 @@ class MutarrisApp(QMainWindow):
             self.btn_undo_canvas.setEnabled(can_undo)
         if hasattr(self, 'btn_redo_canvas') and self.btn_redo_canvas is not None:
             self.btn_redo_canvas.setEnabled(can_redo)
+        if hasattr(self, 'refresh_layers_panel'):
+            self.refresh_layers_panel()
 
     def record_undo_action(self, file_path, action_type, data):
         """تسجيل عملية قابلة للتراجع وتصفير طابور التقدم (Redo) لتلك الصفحة وللتسلسل العام"""
@@ -31810,12 +32617,18 @@ class MutarrisApp(QMainWindow):
                 it = wm.get('item')
                 if it is not None:
                     try:
-                        it.setVisible(show_edits)
+                        it.setVisible(show_edits and not bool(wm.get('hidden', False)))
                     except (RuntimeError, Exception):
                         pass
         if hasattr(self, 'scene') and self.scene is not None:
             for it in self.scene.items():
-                if isinstance(it, (MangaTextItem, MangaBleachShapeItem, MangaWatermarkPixmapItem, TextClipMaskOverlayItem)):
+                if isinstance(it, (MangaTextItem, MangaWatermarkPixmapItem)):
+                    try:
+                        is_hid = bool(getattr(it, 'data_dict', {}).get('hidden', False))
+                        it.setVisible(show_edits and not is_hid)
+                    except (RuntimeError, Exception):
+                        pass
+                elif isinstance(it, (MangaBleachShapeItem, TextClipMaskOverlayItem)):
                     try:
                         it.setVisible(show_edits)
                     except (RuntimeError, Exception):
@@ -32943,6 +33756,8 @@ class MutarrisApp(QMainWindow):
                 removed_pages += 1
 
         if removed_pages > 0:
+            if hasattr(self, 'refresh_layers_panel'):
+                self.refresh_layers_panel()
             self.queue_session_save()
             if not silent:
                 if len(target_paths) > 1:
@@ -32973,8 +33788,15 @@ class MutarrisApp(QMainWindow):
             data_dict=wm_data,
             is_watermark=bool(wm_data.get("is_watermark", True)),
         )
+        if "z_order" in wm_data:
+            try:
+                item.setZValue(float(wm_data["z_order"]))
+            except Exception:
+                pass
+        if wm_data.get("locked"):
+            item.setFlag(QGraphicsItem.ItemIsMovable, False)
         self.scene.addItem(item)
-        if getattr(self, '_show_original_only', False):
+        if getattr(self, '_show_original_only', False) or bool(wm_data.get("hidden", False)):
             item.setVisible(False)
         wm_data["item"] = item
         return item
@@ -33024,6 +33846,8 @@ class MutarrisApp(QMainWindow):
             self.record_undo_action(cur_file, 'add_overlay_image', wm_data)
             self.queue_session_save()
             self.handle_image_selected(item)
+            if hasattr(self, 'refresh_layers_panel'):
+                self.refresh_layers_panel()
             self.status_bar.showMessage("أُضيفت الصورة على الصفحة — تحكّم كامل من الشريط العلوي والمقابض (Delete للحذف).", 3500)
 
     def _sync_image_options_bar(self, item):
@@ -33088,6 +33912,375 @@ class MutarrisApp(QMainWindow):
         self._sync_image_options_bar(item)
         if hasattr(self, 'image_options_bar'):
             self.image_options_bar.setVisible(True)
+        if hasattr(self, '_sync_layers_panel_selection'):
+            self._sync_layers_panel_selection()
+
+    def _toggle_layers_panel(self):
+        exp = not bool(getattr(self, '_layers_panel_expanded', False))
+        self._layers_panel_expanded = exp
+        if hasattr(self, 'layers_body'):
+            self.layers_body.setVisible(exp)
+        if hasattr(self, 'layers_panel_container'):
+            if exp:
+                self.layers_panel_container.setMaximumHeight(16777215)
+                if hasattr(self, 'left_pages_layers_splitter'):
+                    tot = max(280, self.left_pages_layers_splitter.height())
+                    ly_h = min(230, max(150, int(tot * 0.42)))
+                    self.left_pages_layers_splitter.setSizes([max(100, tot - ly_h), ly_h])
+            else:
+                self.layers_panel_container.setMaximumHeight(36)
+        self.refresh_layers_panel()
+
+    def _collect_current_page_layer_entries(self):
+        if not self.images_list or not (0 <= self.current_index < len(self.images_list)):
+            return []
+        cur_file = self.images_list[self.current_index]
+        entries = []
+        for idx_t, td in enumerate(self.texts_history.get(cur_file, [])):
+            it = td.get("item")
+            z_val = float(td.get("z_order", 20.0 + idx_t * 0.001))
+            if it is not None:
+                try:
+                    if it.scene() == self.scene:
+                        z_val = float(it.zValue())
+                except RuntimeError:
+                    it = None
+            raw_txt = str(td.get("text", "") or "").replace("\n", " ").strip()
+            is_wm = bool(td.get("is_watermark", False))
+            label = (f"شعار: {raw_txt[:18]}" if raw_txt else "شعار الفريق") if is_wm else (raw_txt[:22] or "نص فارغ")
+            entries.append({
+                "kind": "watermark" if is_wm else "text",
+                "dict": td,
+                "item": it,
+                "z": z_val,
+                "label": label,
+            })
+        for idx_w, wd in enumerate(self.watermark_images_history.get(cur_file, [])):
+            it = wd.get("item")
+            z_val = float(wd.get("z_order", 25.0 + idx_w * 0.001))
+            if it is not None:
+                try:
+                    if it.scene() == self.scene:
+                        z_val = float(it.zValue())
+                except RuntimeError:
+                    it = None
+            is_wm = bool(wd.get("is_watermark", True))
+            fname = os.path.basename(str(wd.get("path", "") or ""))
+            label = "شعار الفريق (صورة)" if is_wm else (fname[:22] or "صورة مضافة")
+            entries.append({
+                "kind": "watermark" if is_wm else "image",
+                "dict": wd,
+                "item": it,
+                "z": z_val,
+                "label": label,
+            })
+        entries.sort(key=lambda e: e["z"], reverse=True)
+        return entries
+
+    def refresh_layers_panel(self):
+        if not hasattr(self, 'layers_list_widget') or not hasattr(self, 'btn_layers_toggle'):
+            return
+        entries = self._collect_current_page_layer_entries()
+        self._layer_row_refs = entries
+        arrow = "▾" if getattr(self, '_layers_panel_expanded', False) else "▸"
+        self.btn_layers_toggle.setText(f"{arrow} الطبقات ({len(entries)})")
+        if not getattr(self, '_layers_panel_expanded', False):
+            return
+        self._syncing_layers_ui = True
+        try:
+            lw = self.layers_list_widget
+            lw.clear()
+            for idx_e, ent in enumerate(entries):
+                d = ent["dict"]
+                it_scene = ent["item"]
+                hidden = bool(d.get("hidden", False))
+                locked = bool(d.get("locked", False))
+                linked = bool(d.get("link_group_id"))
+                li = QListWidgetItem()
+                li.setSizeHint(QSize(180, 28))
+                li.setData(Qt.UserRole, idx_e)
+                lw.addItem(li)
+
+                row_w = QWidget()
+                row_w.setLayoutDirection(Qt.RightToLeft)
+                hl = QHBoxLayout(row_w)
+                hl.setContentsMargins(4, 1, 2, 1)
+                hl.setSpacing(3)
+
+                kind = ent["kind"]
+                ic_name = "stamp" if kind == "watermark" else ("image-plus" if kind == "image" else "type")
+                ic_col = "#fde68a" if kind == "watermark" else ("#86efac" if kind == "image" else "#93c5fd")
+                ic_lbl = QLabel()
+                ic_lbl.setPixmap(svg_icon(ic_name, ic_col, 12).pixmap(12, 12))
+                ic_lbl.setFixedSize(14, 14)
+                hl.addWidget(ic_lbl)
+
+                name_lbl = QLabel(ent["label"])
+                name_lbl.setStyleSheet(
+                    f"color: {'#64748b' if hidden else '#e2e8f0'}; font-size: 11px; background: transparent;"
+                )
+                name_lbl.setToolTip(ent["label"])
+                name_lbl.setMinimumWidth(0)
+                name_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                hl.addWidget(name_lbl, 1)
+
+                if linked:
+                    lnk_lbl = QLabel()
+                    lnk_lbl.setPixmap(svg_icon("link", "#38bdf8", 11).pixmap(11, 11))
+                    lnk_lbl.setToolTip("طبقة مرتبطة")
+                    lnk_lbl.setFixedSize(13, 13)
+                    hl.addWidget(lnk_lbl)
+
+                _mini_ss = "QPushButton { background: transparent; border: none; border-radius: 3px; padding: 1px; } QPushButton:hover { background: #2d3748; }"
+                btn_eye = QPushButton()
+                btn_eye.setIcon(svg_icon("eye-off" if hidden else "eye", "#64748b" if hidden else "#cbd5e1", 12))
+                btn_eye.setIconSize(QSize(12, 12))
+                btn_eye.setFixedSize(20, 20)
+                btn_eye.setStyleSheet(_mini_ss)
+                btn_eye.setToolTip("إظهار الطبقة" if hidden else "إخفاء الطبقة")
+                btn_eye.clicked.connect(lambda _c=False, e=ent: self._toggle_layer_hidden(e))
+                hl.addWidget(btn_eye)
+
+                btn_lock = QPushButton()
+                btn_lock.setIcon(svg_icon("lock" if locked else "unlock", "#fbbf24" if locked else "#94a3b8", 12))
+                btn_lock.setIconSize(QSize(12, 12))
+                btn_lock.setFixedSize(20, 20)
+                btn_lock.setStyleSheet(_mini_ss)
+                btn_lock.setToolTip("فتح قفل الطبقة" if locked else "قفل الطبقة لمنع التحريك أو التعديل")
+                btn_lock.clicked.connect(lambda _c=False, e=ent: self._toggle_layer_locked(e))
+                hl.addWidget(btn_lock)
+
+                btn_del = QPushButton()
+                btn_del.setIcon(svg_icon("trash", "#fca5a5", 11))
+                btn_del.setIconSize(QSize(11, 11))
+                btn_del.setFixedSize(18, 20)
+                btn_del.setStyleSheet(_mini_ss)
+                btn_del.setToolTip("حذف هذه الطبقة")
+                btn_del.clicked.connect(lambda _c=False, e=ent: self._delete_layer_entry(e))
+                hl.addWidget(btn_del)
+
+                lw.setItemWidget(li, row_w)
+                if it_scene is not None:
+                    try:
+                        if it_scene.isSelected():
+                            li.setSelected(True)
+                    except RuntimeError:
+                        pass
+        finally:
+            self._syncing_layers_ui = False
+
+    def _sync_layers_panel_selection(self):
+        if getattr(self, '_syncing_layers_ui', False) or not getattr(self, '_layers_panel_expanded', False):
+            return
+        if not hasattr(self, 'layers_list_widget'):
+            return
+        self._syncing_layers_ui = True
+        try:
+            lw = self.layers_list_widget
+            for i in range(lw.count()):
+                li = lw.item(i)
+                idx_e = li.data(Qt.UserRole)
+                if idx_e is None or not (0 <= idx_e < len(self._layer_row_refs)):
+                    continue
+                it_sc = self._layer_row_refs[idx_e]["item"]
+                sel = False
+                if it_sc is not None:
+                    try:
+                        sel = bool(it_sc.isSelected())
+                    except RuntimeError:
+                        sel = False
+                if li.isSelected() != sel:
+                    li.setSelected(sel)
+        finally:
+            self._syncing_layers_ui = False
+
+    def _on_layers_selection_changed(self):
+        if getattr(self, '_syncing_layers_ui', False) or not hasattr(self, 'layers_list_widget'):
+            return
+        self._syncing_layers_ui = True
+        try:
+            sel_rows = self.layers_list_widget.selectedItems()
+            self.scene.clearSelection()
+            last_txt = None
+            last_img = None
+            for li in sel_rows:
+                idx_e = li.data(Qt.UserRole)
+                if idx_e is None or not (0 <= idx_e < len(self._layer_row_refs)):
+                    continue
+                ent = self._layer_row_refs[idx_e]
+                it_sc = ent["item"]
+                if it_sc is not None:
+                    try:
+                        it_sc.setSelected(True)
+                        if isinstance(it_sc, MangaTextItem):
+                            last_txt = it_sc
+                        elif isinstance(it_sc, MangaWatermarkPixmapItem):
+                            last_img = it_sc
+                    except RuntimeError:
+                        pass
+            if last_txt is not None:
+                self.handle_text_selected(last_txt)
+            elif last_img is not None:
+                self.handle_image_selected(last_img)
+        finally:
+            self._syncing_layers_ui = False
+
+    def _toggle_layer_hidden(self, entry):
+        d = entry["dict"]
+        new_hidden = not bool(d.get("hidden", False))
+        d["hidden"] = new_hidden
+        it = entry.get("item")
+        if it is not None:
+            try:
+                it.setVisible((not new_hidden) and (not bool(getattr(self, '_show_original_only', False))))
+            except RuntimeError:
+                pass
+        self.queue_session_save()
+        self.refresh_layers_panel()
+
+    def _toggle_layer_locked(self, entry):
+        d = entry["dict"]
+        new_locked = not bool(d.get("locked", False))
+        d["locked"] = new_locked
+        it = entry.get("item")
+        if it is not None:
+            try:
+                it.setFlag(QGraphicsItem.ItemIsMovable, not new_locked)
+                it.update()
+            except RuntimeError:
+                pass
+        self.queue_session_save()
+        self.refresh_layers_panel()
+
+    def _delete_layer_entry(self, entry):
+        if not self.images_list or not (0 <= self.current_index < len(self.images_list)):
+            return
+        cur_file = self.images_list[self.current_index]
+        d = entry["dict"]
+        it = entry.get("item")
+        if entry["kind"] == "text" or (entry["kind"] == "watermark" and d in self.texts_history.get(cur_file, [])):
+            if d in self.texts_history.get(cur_file, []):
+                self.texts_history[cur_file].remove(d)
+                self.record_undo_action(cur_file, 'delete_text', d)
+            if it is not None:
+                try:
+                    if it.scene() == self.scene:
+                        self.scene.removeItem(it)
+                except RuntimeError:
+                    pass
+            if getattr(self, 'current_selected_text', None) is it:
+                self.current_selected_text = None
+        else:
+            if d in self.watermark_images_history.get(cur_file, []):
+                self.watermark_images_history[cur_file].remove(d)
+                self.record_undo_action(cur_file, 'delete_overlay_image', d)
+            if it is not None:
+                try:
+                    if it.scene() == self.scene:
+                        self.scene.removeItem(it)
+                except RuntimeError:
+                    pass
+            if getattr(self, 'current_selected_image', None) is it:
+                self.clear_image_selection()
+        self.queue_session_save()
+        self.refresh_layers_panel()
+
+    def _delete_selected_layers(self):
+        if not hasattr(self, 'layers_list_widget'):
+            return
+        sel = list(self.layers_list_widget.selectedItems())
+        targets = []
+        for li in sel:
+            idx_e = li.data(Qt.UserRole)
+            if idx_e is not None and 0 <= idx_e < len(self._layer_row_refs):
+                targets.append(self._layer_row_refs[idx_e])
+        for ent in targets:
+            self._delete_layer_entry(ent)
+
+    def _toggle_link_selected_layers(self):
+        if not hasattr(self, 'layers_list_widget'):
+            return
+        sel = list(self.layers_list_widget.selectedItems())
+        targets = []
+        for li in sel:
+            idx_e = li.data(Qt.UserRole)
+            if idx_e is not None and 0 <= idx_e < len(self._layer_row_refs):
+                targets.append(self._layer_row_refs[idx_e])
+        if len(targets) >= 2:
+            existing_gids = {t["dict"].get("link_group_id") for t in targets if t["dict"].get("link_group_id")}
+            if len(existing_gids) == 1 and all(t["dict"].get("link_group_id") for t in targets):
+                for t in targets:
+                    t["dict"].pop("link_group_id", None)
+                self.status_bar.showMessage("فُكّ ربط الطبقات المحدّدة.", 2500)
+            else:
+                gid = f"lnk_{int(time.time() * 1000)}_{len(targets)}"
+                for t in targets:
+                    t["dict"]["link_group_id"] = gid
+                self.status_bar.showMessage(f"رُبطت {len(targets)} طبقات معًا — تتحرّك الآن كوحدة واحدة.", 3000)
+            self.queue_session_save()
+            self.refresh_layers_panel()
+        elif len(targets) == 1 and targets[0]["dict"].get("link_group_id"):
+            gid = targets[0]["dict"].get("link_group_id")
+            for ent in self._layer_row_refs:
+                if ent["dict"].get("link_group_id") == gid:
+                    ent["dict"].pop("link_group_id", None)
+            self.status_bar.showMessage("فُكّ ربط المجموعة.", 2500)
+            self.queue_session_save()
+            self.refresh_layers_panel()
+        else:
+            self.status_bar.showMessage("حدّد طبقتين أو أكثر في قائمة الطبقات لربطهما معًا.", 2500)
+
+    def _move_selected_layer_z(self, delta):
+        entries = self._collect_current_page_layer_entries()
+        if not entries or not hasattr(self, 'layers_list_widget'):
+            return
+        sel = self.layers_list_widget.selectedItems()
+        if not sel:
+            return
+        idx_e = sel[0].data(Qt.UserRole)
+        if idx_e is None or not (0 <= idx_e < len(entries)):
+            return
+        # entries مرتّبة من الأعلى إلى الأسفل: delta > 0 يرفعها للأعلى (نقص index)
+        new_idx = idx_e - (1 if delta > 0 else -1)
+        if not (0 <= new_idx < len(entries)):
+            return
+        entries[idx_e], entries[new_idx] = entries[new_idx], entries[idx_e]
+        total = len(entries)
+        for pos_i, ent in enumerate(entries):
+            new_z = 20.0 + float(total - pos_i) * 0.1
+            ent["dict"]["z_order"] = round(new_z, 3)
+            if ent["item"] is not None:
+                try:
+                    ent["item"].setZValue(new_z)
+                except RuntimeError:
+                    pass
+        self.queue_session_save()
+        self.refresh_layers_panel()
+
+    def _sync_linked_layer_move(self, moved_item, dx, dy):
+        if getattr(self, '_syncing_linked_layers', False) or moved_item is None:
+            return
+        gid = getattr(moved_item, 'data_dict', {}).get("link_group_id")
+        if not gid or not hasattr(self, 'scene') or self.scene is None:
+            return
+        self._syncing_linked_layers = True
+        try:
+            for other in self.scene.items():
+                if other is moved_item:
+                    continue
+                if not isinstance(other, (MangaTextItem, MangaWatermarkPixmapItem)):
+                    continue
+                od = getattr(other, 'data_dict', None)
+                if not isinstance(od, dict) or od.get("link_group_id") != gid or od.get("locked"):
+                    continue
+                if other.isSelected():
+                    continue
+                other.setPos(other.pos().x() + dx, other.pos().y() + dy)
+                od["x"] = float(other.pos().x())
+                od["y"] = float(other.pos().y())
+                _translate_clip_mask_of_item(other, dx, dy)
+        finally:
+            self._syncing_linked_layers = False
 
     def clear_image_selection(self):
         prev = getattr(self, 'current_selected_image', None)
@@ -33927,9 +35120,16 @@ class MutarrisApp(QMainWindow):
             text_data['_uid'] = f"txt_{id(text_data)}_{len(getattr(self, 'global_undo_order', []))}"
         item = MangaTextItem(text_data)
         item.setPos(text_data["x"], text_data["y"])
+        if "z_order" in text_data:
+            try:
+                item.setZValue(float(text_data["z_order"]))
+            except Exception:
+                pass
+        if text_data.get("locked"):
+            item.setFlag(QGraphicsItem.ItemIsMovable, False)
         text_data["item"] = item
         self.scene.addItem(item)
-        if getattr(self, '_show_original_only', False):
+        if getattr(self, '_show_original_only', False) or bool(text_data.get("hidden", False)):
             item.setVisible(False)
         return item
 
@@ -34415,6 +35615,8 @@ class MutarrisApp(QMainWindow):
                     self.btn_text_color.setIcon(svg_icon("palette", "#ffffff" if tcol.lightness() < 140 else "#111217", 12))
 
         self.tool_tabs.setCurrentIndex(0)
+        if hasattr(self, '_sync_layers_panel_selection'):
+            self._sync_layers_panel_selection()
         self.status_bar.showMessage("تم تحديد النص. حدد أي كلمة أو رمز داخل الصندوق لتخصيص خطه أو حجمه أو أبعاده بمفرده.", 3000)
 
     def on_live_text_content_changed(self):
@@ -34732,12 +35934,258 @@ class MutarrisApp(QMainWindow):
             pass
         return None
 
-    def split_typeset_preview_bubble(self, preview_item):
-        """فصل فقاعة معاينة مرقّمة (MangaTypesetPreviewBubbleItem) إلى فصّين (يمين / يسار) داخل اللوحة."""
+    @staticmethod
+    def _split_arabic_text_n_parts(text, n):
+        """تقسيم نص عربي إلى n أجزاء متوازنة بترتيب القراءة (يمين ← يسار)."""
+        n = max(2, min(10, int(n or 2)))
+        txt = (text or "").strip()
+        if not txt:
+            return [""] * n
+        if n == 2:
+            p1, p2 = MutarrisApp._split_arabic_text_two_halves(txt)
+            return [p1, p2]
+        # 1. إن كان عدد الأسطر يساوي n أو أكثر
+        lines = [l.strip() for l in txt.split('\n') if l.strip()]
+        if len(lines) >= n:
+            out = []
+            for i in range(n):
+                s = (i * len(lines)) // n
+                e = ((i + 1) * len(lines)) // n
+                out.append("\n".join(lines[s:e]))
+            return out
+        # 2. إن كان هناك جمل مفصولة بعلامات ترقيم كافية
+        segs = [s.strip() for s in re.split(r'(?<=[؟!.،؛—–])\s+', txt) if s.strip()]
+        if len(segs) >= n:
+            out = []
+            for i in range(n):
+                s = (i * len(segs)) // n
+                e = ((i + 1) * len(segs)) // n
+                out.append(" ".join(segs[s:e]))
+            return out
+        # 3. توزيع متوازن بالكلمات
+        words = txt.split()
+        out = []
+        for i in range(n):
+            s = (i * len(words)) // n
+            e = ((i + 1) * len(words)) // n
+            out.append(" ".join(words[s:e]) if s < e else "")
+        return out
+
+    def _detect_n_split_xs_in_current_img(self, bx, by, bw, bh, parts=2):
+        """إرجاع parts-1 مواضع فصل أفقية مرتّبة تصاعديًّا داخل [0, bw]."""
+        parts = max(2, min(10, int(parts or 2)))
+        if parts == 2:
+            sx = self._detect_split_x_in_current_img(bx, by, bw, bh)
+            return [float(sx) if sx is not None else float(bw) * 0.50]
+        img = getattr(self, 'orig_cv_img', None)
+        if img is None:
+            img = getattr(self, 'current_cv_img', None)
+        col_heights = None
+        if img is not None and bw >= 40 and bh >= 24:
+            try:
+                h_img, w_img = img.shape[:2]
+                y1, y2 = max(0, int(by)), min(h_img, int(by + bh))
+                x1, x2 = max(0, int(bx)), min(w_img, int(bx + bw))
+                roi = img[y1:y2, x1:x2]
+                if roi.size > 0:
+                    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if len(roi.shape) == 3 else roi
+                    _, thresh = cv2.threshold(gray, 220, 255, cv2.THRESH_BINARY)
+                    ch = (thresh == 255).sum(axis=0).astype(np.float32)
+                    k_s = max(3, min(11, (len(ch) // 24) | 1))
+                    col_heights = cv2.GaussianBlur(ch.reshape(1, -1), (k_s, 1), 0).ravel()
+            except Exception:
+                col_heights = None
+        cuts = []
+        min_gap = max(16.0, float(bw) * 0.45 / parts)
+        for k in range(1, parts):
+            exp_x = float(bw) * (k / float(parts))
+            chosen = exp_x
+            if col_heights is not None and len(col_heights) > 10:
+                win_half = max(10, int(bw * 0.32 / parts))
+                lo = max(int(min_gap if k == 1 else cuts[-1] + min_gap), int(exp_x - win_half))
+                hi = min(int(len(col_heights) - min_gap), int(exp_x + win_half))
+                if hi > lo + 2:
+                    sub_h = col_heights[lo:hi]
+                    v_off = int(np.argmin(sub_h))
+                    if float(sub_h[v_off]) < float(np.median(col_heights)) * 0.96:
+                        chosen = float(lo + v_off)
+            if cuts and chosen <= cuts[-1] + 12.0:
+                chosen = min(float(bw) - 12.0, cuts[-1] + max(14.0, float(bw) / parts))
+            cuts.append(max(12.0, min(float(bw) - 12.0, chosen)))
+        return cuts
+
+    def _show_split_bubble_button_menu(self, pos):
+        menu = QMenu(self)
+        menu.setLayoutDirection(Qt.RightToLeft)
+        for n_p, lbl_p in ((2, "فصل إلى قسمين (2)"), (3, "فصل إلى 3 أقسام"), (4, "فصل إلى 4 أقسام")):
+            act = menu.addAction(lbl_p)
+            act.triggered.connect(lambda _chk=False, n=n_p: self.split_selected_text_bubble(parts=n))
+        act_c = menu.addAction("عدد مخصّص...")
+        act_c.triggered.connect(lambda: self.split_selected_text_bubble(prompt_parts=True))
+        menu.exec_(self.btn_split_bubble.mapToGlobal(pos))
+
+    def _on_gpu_mode_changed(self):
+        if ai_runtime is None or not hasattr(self, 'cmb_gpu_mode'):
+            return
+        mode = str(self.cmb_gpu_mode.currentData() or "auto")
+        ai_runtime.set_gpu_mode(mode)
+        if hasattr(self, 'lbl_gpu_active_status'):
+            self.lbl_gpu_active_status.setText(f"الوضع النشط: {ai_runtime.get_acceleration_status_label()}")
+        if hasattr(self, 'status_bar'):
+            lbl = "تلقائي (كرت الشاشة إن توفّر)" if mode == "auto" else "المعالج فقط (CPU)"
+            self.status_bar.showMessage(f"حُدّث وضع تسريع الذكاء الاصطناعي إلى: {lbl}.", 3500)
+
+    def _on_auto_unload_toggled(self, checked):
+        if ai_runtime is None:
+            return
+        ai_runtime.save_perf_config({"auto_unload_models": bool(checked)})
+
+    def _unload_models_now(self):
+        if ai_runtime is None:
+            return
+        cnt = ai_runtime.unload_idle_models(force=True)
+        if hasattr(self, 'status_bar'):
+            if cnt > 0:
+                self.status_bar.showMessage(f"فُرّغت {cnt} نماذج من الذاكرة بنجاح (تُحمّل تلقائيًّا عند الحاجة).", 3500)
+            else:
+                self.status_bar.showMessage("الذاكرة نظيفة بالفعل — لا توجد نماذج محمّلة حاليًّا.", 2500)
+
+    def apply_quick_clean_box(self, rect_scene: QRectF, force_full_box: bool = False):
+        """
+        أداة مربع التنظيف الذكي (Q):
+        يلتقط النص داخل المربع المسحوب تلقائيًّا؛ فإن كانت الخلفية بيضاء صافية بيّضها نظيفًا،
+        وإلا شغّل الترميم الذكي (مع إعادة بناء الخطوط المتوازية إن كانت خلفيةً مخطّطة).
+        """
+        if self.current_cv_img is None or not (0 <= self.current_index < len(self.images_list)):
+            return
+        cur_file = self.images_list[self.current_index]
+        h, w = self.current_cv_img.shape[:2]
+        x0 = max(0, min(w - 2, int(math.floor(rect_scene.left()))))
+        y0 = max(0, min(h - 2, int(math.floor(rect_scene.top()))))
+        x1 = max(x0 + 2, min(w, int(math.ceil(rect_scene.right()))))
+        y1 = max(y0 + 2, min(h, int(math.ceil(rect_scene.bottom()))))
+        bw, bh = x1 - x0, y1 - y0
+        if bw < 8 or bh < 8:
+            return
+
+        # لقطة مرئية شاملة للصفحة الحالية (الأصل + الترميم + التبييض)
+        vis_bgr = self.current_cv_img.copy()
+        if getattr(self, 'bleach_mask_qimg', None) is not None and not self.bleach_mask_qimg.isNull():
+            _composite_premul_qimage_onto_bgr(vis_bgr, self.bleach_mask_qimg)
+
+        roi = vis_bgr[y0:y1, x0:x1]
+        gray_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
+        # فحص الإطار الخارجي للمربع المسحوب لمعرفة هل الخلفية بيضاء صافية أم خلفية رسم/مخطّطة
+        b_t = max(2, min(5, min(bw, bh) // 6))
+        frame_mask = np.zeros((bh, bw), dtype=bool)
+        frame_mask[:b_t, :] = True
+        frame_mask[-b_t:, :] = True
+        frame_mask[:, :b_t] = True
+        frame_mask[:, -b_t:] = True
+        frame_vals = gray_roi[frame_mask]
+        pure_white_r = float(np.count_nonzero(frame_vals > 235)) / max(1, frame_vals.size)
+        mid_gray_r = float(np.count_nonzero((frame_vals >= 115) & (frame_vals <= 235))) / max(1, frame_vals.size)
+        is_clean_white_bg = (not force_full_box) and (pure_white_r >= 0.88) and (mid_gray_r <= 0.06)
+
+        if is_clean_white_bg:
+            if not hasattr(self, 'bleach_masks') or self.bleach_masks is None:
+                self.bleach_masks = {}
+            bl_img = self.bleach_masks.get(cur_file)
+            if bl_img is None or bl_img.isNull() or bl_img.width() != w or bl_img.height() != h:
+                bl_img = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+                bl_img.fill(Qt.transparent)
+                self.bleach_masks[cur_file] = bl_img
+                self.bleach_mask_qimg = bl_img
+            before_b = self.bleach_mask_qimg.copy()
+            painter = QPainter(self.bleach_mask_qimg)
+            fill_col = getattr(self, 'current_color', QColor(255, 255, 255))
+            painter.fillRect(QRect(x0, y0, bw, bh), fill_col)
+            painter.end()
+            if getattr(self, 'bleach_mask_item', None) is not None:
+                self.bleach_mask_item.setPixmap(QPixmap.fromImage(self.bleach_mask_qimg))
+            self.record_undo_action(cur_file, 'raster_stroke', (None, before_b, None, None, None))
+            if hasattr(self.view, 'invalidate_clone_preview'):
+                self.view.invalidate_clone_preview()
+            self.queue_session_save()
+            self.status_bar.showMessage("بيّض المربع المحدّد بنظافة (Ctrl+Z للتراجع).", 2500)
+            return
+
+        # مسار الترميم الذكي (مع إعادة بناء الخطوط المتوازية إن وُجدت)
+        pad = 36
+        cx0 = max(0, x0 - pad)
+        cy0 = max(0, y0 - pad)
+        cx1 = min(w, x1 + pad)
+        cy1 = min(h, y1 + pad)
+        crop_bgr = vis_bgr[cy0:cy1, cx0:cx1].copy()
+        mask_crop = np.zeros((cy1 - cy0, cx1 - cx0), dtype=np.uint8)
+        ix0, iy0 = x0 - cx0, y0 - cy0
+        ix1, iy1 = x1 - cx0, y1 - cy0
+
+        if force_full_box:
+            mask_crop[iy0:iy1, ix0:ix1] = 255
+        else:
+            # محاولة التقاط الحروف داخل المربع بدقة عبر كاشف الذكاء الاصطناعي أو تباين الحبر مع الإطار
+            used_ai_m = False
+            try:
+                det = MangaAIDetector.get_instance()
+                if det.is_available():
+                    t_mask, _ = det.get_text_mask_and_boxes(crop_bgr)
+                    if t_mask is not None:
+                        sub_tm = t_mask[iy0:iy1, ix0:ix1]
+                        if np.count_nonzero(sub_tm) >= 18:
+                            mask_crop[iy0:iy1, ix0:ix1] = cv2.dilate(
+                                sub_tm, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+                            )
+                            used_ai_m = True
+            except Exception:
+                pass
+            if not used_ai_m:
+                # التقاط ضربات النص بالتباين عن الخلفية المحيطة (أو كامل المربع إن كان ممتلئًا بالتباين)
+                bg_med = int(round(float(np.median(frame_vals)))) if frame_vals.size > 0 else 255
+                stroke_m = (np.abs(gray_roi.astype(np.int16) - bg_med) > 40).astype(np.uint8) * 255
+                if np.count_nonzero(stroke_m) >= 15 and np.count_nonzero(stroke_m) <= int(bw * bh * 0.78):
+                    mask_crop[iy0:iy1, ix0:ix1] = cv2.dilate(
+                        stroke_m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+                    )
+                else:
+                    mask_crop[iy0:iy1, ix0:ix1] = 255
+
+        if not np.any(mask_crop > 20):
+            mask_crop[iy0:iy1, ix0:ix1] = 255
+
+        inp = MangaInpainter.get_instance()
+        # يعمل مسار الخطوط المتوازية حتى لو لم يتوفّر نموذج LaMa
+        res_bgr = inp.inpaint_crop(crop_bgr, mask_crop)
+        if res_bgr is None or np.array_equal(res_bgr, crop_bgr):
+            # بديل سريع نظيف عند غياب LaMa
+            res_bgr = cv2.inpaint(crop_bgr, (mask_crop > 20).astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA)
+
+        if not hasattr(self, 'inpaint_layers') or self.inpaint_layers is None:
+            self.inpaint_layers = {}
+        inp_layer = self.inpaint_layers.get(cur_file)
+        if inp_layer is None or inp_layer.isNull() or inp_layer.width() != w or inp_layer.height() != h:
+            inp_layer = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+            inp_layer.fill(Qt.transparent)
+            self.inpaint_layers[cur_file] = inp_layer
+        before_il = inp_layer.copy()
+        painter = QPainter(inp_layer)
+        _paint_masked_inpaint_patch(painter, cx0, cy0, res_bgr, mask_crop)
+        painter.end()
+        if getattr(self, 'inpaint_item', None) is not None:
+            self.inpaint_item.setPixmap(QPixmap.fromImage(inp_layer))
+        self.record_undo_action(cur_file, 'raster_stroke', (None, None, None, before_il, None))
+        if hasattr(self.view, 'invalidate_clone_preview'):
+            self.view.invalidate_clone_preview()
+        self.queue_session_save()
+        self.status_bar.showMessage("نُظّف ورُمّم المربع المحدّد بنجاح (Ctrl+Z للتراجع).", 2500)
+
+    def split_typeset_preview_bubble(self, preview_item, parts=2):
+        """فصل فقاعة معاينة مرقّمة (MangaTypesetPreviewBubbleItem) إلى قسمين أو 3 أو 4 أو عدد مخصّص (يمين ← يسار)."""
         if preview_item is None or not hasattr(self, 'typeset_preview_items'):
             return
         if preview_item not in self.typeset_preview_items or preview_item.scene() != self.scene:
             return
+        parts = max(2, min(10, int(parts or 2)))
         before_state = self._snapshot_typeset_preview_state()
         r = QRectF(preview_item.box_rect)
         orig_rect = getattr(preview_item, 'orig_bubble_rect', None)
@@ -34746,28 +36194,21 @@ class MutarrisApp(QMainWindow):
         else:
             bx, by, bw, bh = r.x(), r.y(), r.width(), r.height()
 
-        split_x = self._detect_split_x_in_current_img(bx, by, bw, bh)
-        if split_x is None:
-            split_x = bw * 0.50
-
-        w_right = max(24.0, bw - split_x)
-        bx_right = bx + split_x
-        w_left = max(24.0, split_x)
-        bx_left = bx
+        cut_xs = self._detect_n_split_xs_in_current_img(bx, by, bw, bh, parts=parts)
+        bounds_x = [0.0] + cut_xs + [bw]
+        slices_rtl = []
+        for idx_s in range(len(bounds_x) - 2, -1, -1):
+            xs0 = bounds_x[idx_s]
+            xs1 = bounds_x[idx_s + 1]
+            slices_rtl.append((bx + xs0, max(20.0, xs1 - xs0), idx_s == 0, idx_s == len(bounds_x) - 2))
 
         poly_pts = getattr(preview_item, 'poly_pts', None) or getattr(preview_item, 'bubble_poly', None)
-        poly_right, tight_r = _clip_poly_pts_to_bbox(poly_pts, [bx_right, by, w_right, bh], pad_left=1, pad_right=0)
-        poly_left, tight_l = _clip_poly_pts_to_bbox(poly_pts, [bx_left, by, w_left, bh], pad_left=0, pad_right=1)
-
-        bbox_r = [bx_right, float(tight_r[1]), w_right, float(tight_r[3])] if (tight_r and tight_r[2] >= 20 and tight_r[3] >= 20) else [bx_right, by, w_right, bh]
-        bbox_l = [bx_left, float(tight_l[1]), w_left, float(tight_l[3])] if (tight_l and tight_l[2] >= 20 and tight_l[3] >= 20) else [bx_left, by, w_left, bh]
+        text_parts = self._split_arabic_text_n_parts(preview_item.assigned_text or "", parts)
 
         def _inner_rect(bb):
             pw = max(4.0, bb[2] * 0.08)
             ph = max(4.0, bb[3] * 0.08)
-            return QRectF(bb[0] + pw, bb[1] + ph, max(24.0, bb[2] - 2.0 * pw), max(24.0, bb[3] - 2.0 * ph))
-
-        part_r, part_l = self._split_arabic_text_two_halves(preview_item.assigned_text or "")
+            return QRectF(bb[0] + pw, bb[1] + ph, max(20.0, bb[2] - 2.0 * pw), max(20.0, bb[3] - 2.0 * ph))
 
         orig_idx = int(preview_item.bubble_index)
         font_fam = preview_item.font_family
@@ -34776,44 +36217,50 @@ class MutarrisApp(QMainWindow):
         b_shape = getattr(preview_item, 'bubble_shape', 'oval')
         dia_meta = dict(getattr(preview_item, 'dia_meta', {}) or {})
 
-        # تحديث الفص الأيمن مكان الفقاعة الأصلية
-        rect_r = _inner_rect(bbox_r)
-        preview_item.prepareGeometryChange()
-        preview_item.box_rect = rect_r
-        preview_item.setPolygon(QPolygonF(rect_r))
-        preview_item.orig_bubble_rect = list(bbox_r)
-        preview_item.core_center = [bbox_r[0] + bbox_r[2] / 2.0, bbox_r[1] + bbox_r[3] / 2.0]
-        preview_item.poly_pts = poly_right
-        preview_item.bubble_poly = poly_right
-        preview_item.assigned_text = part_r
-        preview_item.update_geometry()
-        preview_item.update()
-
-        # إنشاء الفص الأيسر مباشرةً بعده في الترتيب
-        rect_l = _inner_rect(bbox_l)
-        left_item = MangaTypesetPreviewBubbleItem(
-            QPolygonF(rect_l),
-            bubble_index=orig_idx + 1,
-            text=part_l,
-            font_family=font_fam,
-            app_ref=self,
-        )
-        left_item.font_user_set = bool(getattr(preview_item, 'font_user_set', False))
-        left_item.is_inverted = is_inv
-        left_item.needs_bleach = needs_b
-        left_item.bubble_shape = b_shape
-        left_item.orig_bubble_rect = list(bbox_l)
-        left_item.core_center = [bbox_l[0] + bbox_l[2] / 2.0, bbox_l[1] + bbox_l[3] / 2.0]
-        left_item.poly_pts = poly_left
-        left_item.bubble_poly = poly_left
-        left_item.user_resized_box = False
-        left_item.dia_meta = dict(dia_meta)
-        self.scene.addItem(left_item)
+        new_items = []
+        for s_i, (s_bx, s_bw, is_leftmost, is_rightmost) in enumerate(slices_rtl):
+            raw_bb = [s_bx, by, s_bw, bh]
+            poly_s, tight_s = _clip_poly_pts_to_bbox(poly_pts, raw_bb, pad_left=(0 if is_leftmost else 1), pad_right=(0 if is_rightmost else 1))
+            bb_s = [s_bx, float(tight_s[1]), s_bw, float(tight_s[3])] if (tight_s and tight_s[2] >= 16 and tight_s[3] >= 16) else raw_bb
+            rect_s = _inner_rect(bb_s)
+            txt_s = text_parts[s_i] if s_i < len(text_parts) else ""
+            if s_i == 0:
+                preview_item.prepareGeometryChange()
+                preview_item.box_rect = rect_s
+                preview_item.setPolygon(QPolygonF(rect_s))
+                preview_item.orig_bubble_rect = list(bb_s)
+                preview_item.core_center = [bb_s[0] + bb_s[2] / 2.0, bb_s[1] + bb_s[3] / 2.0]
+                preview_item.poly_pts = poly_s
+                preview_item.bubble_poly = poly_s
+                preview_item.assigned_text = txt_s
+                preview_item.update_geometry()
+                preview_item.update()
+            else:
+                it_s = MangaTypesetPreviewBubbleItem(
+                    QPolygonF(rect_s),
+                    bubble_index=orig_idx + s_i,
+                    text=txt_s,
+                    font_family=font_fam,
+                    app_ref=self,
+                )
+                it_s.font_user_set = bool(getattr(preview_item, 'font_user_set', False))
+                it_s.is_inverted = is_inv
+                it_s.needs_bleach = needs_b
+                it_s.bubble_shape = b_shape
+                it_s.orig_bubble_rect = list(bb_s)
+                it_s.core_center = [bb_s[0] + bb_s[2] / 2.0, bb_s[1] + bb_s[3] / 2.0]
+                it_s.poly_pts = poly_s
+                it_s.bubble_poly = poly_s
+                it_s.user_resized_box = False
+                it_s.dia_meta = dict(dia_meta)
+                self.scene.addItem(it_s)
+                new_items.append(it_s)
 
         items = [it for it in self.typeset_preview_items if it.scene() == self.scene]
         items.sort(key=lambda it: it.bubble_index)
         pos_ins = items.index(preview_item) + 1 if preview_item in items else len(items)
-        items.insert(pos_ins, left_item)
+        for off, it_new in enumerate(new_items):
+            items.insert(pos_ins + off, it_new)
         for i_new, it in enumerate(items):
             it.bubble_index = i_new + 1
             it.update_geometry()
@@ -34821,10 +36268,10 @@ class MutarrisApp(QMainWindow):
         self.typeset_preview_items = items
         self.save_current_typeset_preview_to_cache()
         self._record_typeset_preview_undo(before_state)
-        self.status_bar.showMessage(f"فُصلت الفقاعة #{orig_idx} إلى فصّين (#{orig_idx} يمين و#{orig_idx + 1} يسار). (Ctrl+Z للتراجع)", 3500)
+        self.status_bar.showMessage(f"فُصلت الفقاعة #{orig_idx} إلى {parts} أقسام (يمين ← يسار). (Ctrl+Z للتراجع)", 3500)
 
-    def split_selected_text_bubble(self):
-        """فصل الفقاعة النصية المحددة على اللوحة إلى فقاعتين (يمين / يسار) مع تقسيم النص تلقائيًّا ودعم Ctrl+Z."""
+    def split_selected_text_bubble(self, parts=2, prompt_parts=False):
+        """فصل الفقاعة النصية المحددة على اللوحة إلى قسمين أو 3 أو 4 أو عدد مخصّص (يمين ← يسار) مع دعم Ctrl+Z."""
         if not self.images_list or not (0 <= self.current_index < len(self.images_list)):
             return
         target = self.current_selected_text
@@ -34832,16 +36279,22 @@ class MutarrisApp(QMainWindow):
             sel = self.get_selected_text_items()
             target = sel[0] if sel else None
         if target is None or not isinstance(target, MangaTextItem):
-            self.status_bar.showMessage("ℹ حدد فقاعة نصية أولًا لفصلها إلى فصّين.", 2500)
+            self.status_bar.showMessage("ℹ حدد فقاعة نصية أولًا لفصلها.", 2500)
             return
+        if prompt_parts:
+            n_val, ok_n = QInputDialog.getInt(self, "فصل الفقاعة", "عدد الأقسام (من 2 إلى 10):", 3, 2, 10)
+            if not ok_n:
+                return
+            parts = n_val
+        parts = max(2, min(10, int(parts or 2)))
 
         file_path = self.images_list[self.current_index]
         d = target.data_dict
         full_txt = (target.toPlainText() or d.get("text", "")).strip()
 
-        # احترام موضع المؤشر في محرر النص إذا وضعه المستخدم داخل الجملة
-        part_r, part_l = "", ""
-        if hasattr(self, 'selected_text_edit') and self.selected_text_edit is not None and self.selected_text_edit.hasFocus():
+        # احترام موضع المؤشر في محرر النص عند الفصل لقسمين
+        text_parts = []
+        if parts == 2 and hasattr(self, 'selected_text_edit') and self.selected_text_edit is not None and self.selected_text_edit.hasFocus():
             ed_txt = self.selected_text_edit.toPlainText()
             cur = self.selected_text_edit.textCursor()
             cut = cur.selectionStart() if cur.hasSelection() else cur.position()
@@ -34849,17 +36302,16 @@ class MutarrisApp(QMainWindow):
                 cand_r = ed_txt[:cut].strip()
                 cand_l = ed_txt[cut:].strip()
                 if cand_r and cand_l:
-                    part_r, part_l = cand_r, cand_l
-        if not part_r or not part_l:
-            part_r, part_l = self._split_arabic_text_two_halves(full_txt)
-        if not part_r and not part_l:
+                    text_parts = [cand_r, cand_l]
+        if not text_parts:
+            text_parts = self._split_arabic_text_n_parts(full_txt, parts)
+        if not any(text_parts):
             self.status_bar.showMessage("ℹ الفقاعة فارغة لا تحتوي على نص لفصله.", 2500)
             return
 
         if hasattr(self, '_close_clip_mask_overlay'):
             self._close_clip_mask_overlay()
 
-        # تحديد حدود الفقاعة الأصلية لحساب موضعي الفص الأيمن والأيسر بدقة
         src_b = d.get("src_bubble") or d.get("orig_bubble_rect")
         has_real_src_b = bool(src_b and len(src_b) == 4 and float(src_b[2]) >= 48.0)
         if has_real_src_b:
@@ -34868,22 +36320,15 @@ class MutarrisApp(QMainWindow):
             sr = target.sceneBoundingRect()
             bx, by, bw, bh = sr.x(), sr.y(), max(120.0, sr.width()), max(40.0, sr.height())
 
-        split_x = self._detect_split_x_in_current_img(bx, by, bw, bh)
-        if split_x is None:
-            split_x = bw * 0.50
-
-        w_right = max(36.0, bw - split_x)
-        bx_right = bx + split_x
-        w_left = max(36.0, split_x)
-        bx_left = bx
+        cut_xs = self._detect_n_split_xs_in_current_img(bx, by, bw, bh, parts=parts)
+        bounds_x = [0.0] + cut_xs + [bw]
+        slices_rtl = []
+        for idx_s in range(len(bounds_x) - 2, -1, -1):
+            xs0 = bounds_x[idx_s]
+            xs1 = bounds_x[idx_s + 1]
+            slices_rtl.append((bx + xs0, max(28.0, xs1 - xs0), idx_s == 0, idx_s == len(bounds_x) - 2))
 
         poly_pts = d.get("bubble_poly")
-        poly_right, tight_r = _clip_poly_pts_to_bbox(poly_pts, [bx_right, by, w_right, bh], pad_left=1, pad_right=0)
-        poly_left, tight_l = _clip_poly_pts_to_bbox(poly_pts, [bx_left, by, w_left, bh], pad_left=0, pad_right=1)
-
-        bbox_r = [bx_right, float(tight_r[1]), w_right, float(tight_r[3])] if (tight_r and tight_r[2] >= 20 and tight_r[3] >= 20) else [bx_right, by, w_right, bh]
-        bbox_l = [bx_left, float(tight_l[1]), w_left, float(tight_l[3])] if (tight_l and tight_l[2] >= 20 and tight_l[3] >= 20) else [bx_left, by, w_left, bh]
-
         orig_rich_spans = d.get('rich_spans') or []
         orig_clean_full = _strip_invisible_dir_marks(full_txt)
 
@@ -34923,7 +36368,7 @@ class MutarrisApp(QMainWindow):
             nd['rich_spans'] = _slice_rich_spans_for_part(txt_part, search_from=search_from)
             nd['alternatives'] = [txt_part]
             nd['alt_index'] = 0
-            tw_lobe = max(36.0, bb[2] * 0.84) if has_real_src_b else max(60.0, float(d.get('width', bb[2])) * 0.80)
+            tw_lobe = max(32.0, bb[2] * 0.84) if has_real_src_b else max(50.0, float(d.get('width', bb[2])) / max(1.0, parts * 0.6))
             th_lobe = max(28.0, bb[3] * 0.84)
             cx_l = bb[0] + bb[2] / 2.0
             cy_l = bb[1] + bb[3] / 2.0
@@ -34947,11 +36392,19 @@ class MutarrisApp(QMainWindow):
             nd['item'] = it_l
             return nd, it_l
 
-        right_d, right_it = _make_lobe_dict(part_r, bbox_r, poly_right, "R", search_from=0)
-        left_search_from = len(_strip_invisible_dir_marks(part_r)) if part_l else 0
-        left_d, left_it = _make_lobe_dict(part_l or part_r, bbox_l, poly_left, "L", search_from=left_search_from)
+        new_dicts = []
+        new_items = []
+        search_cursor = 0
+        for s_i, (s_bx, s_bw, is_leftmost, is_rightmost) in enumerate(slices_rtl):
+            raw_bb = [s_bx, by, s_bw, bh]
+            poly_s, tight_s = _clip_poly_pts_to_bbox(poly_pts, raw_bb, pad_left=(0 if is_leftmost else 1), pad_right=(0 if is_rightmost else 1))
+            bb_s = [s_bx, float(tight_s[1]), s_bw, float(tight_s[3])] if (tight_s and tight_s[2] >= 16 and tight_s[3] >= 16) else raw_bb
+            part_txt = text_parts[s_i] if s_i < len(text_parts) else ""
+            nd, it_n = _make_lobe_dict(part_txt or (text_parts[0] if text_parts else ""), bb_s, poly_s, f"P{s_i + 1}", search_from=search_cursor)
+            search_cursor += len(_strip_invisible_dir_marks(part_txt))
+            new_dicts.append(nd)
+            new_items.append(it_n)
 
-        # إزالة الفقاعة الأصلية وإضافة الفصّين في خطوة تراجع واحدة
         if file_path not in self.texts_history:
             self.texts_history[file_path] = []
         if d in self.texts_history[file_path]:
@@ -34959,17 +36412,18 @@ class MutarrisApp(QMainWindow):
         if target.scene() == self.scene:
             self.scene.removeItem(target)
 
-        self.texts_history[file_path].append(right_d)
-        self.texts_history[file_path].append(left_d)
-        self.scene.addItem(right_it)
-        self.scene.addItem(left_it)
+        for nd, it_n in zip(new_dicts, new_items):
+            self.texts_history[file_path].append(nd)
+            self.scene.addItem(it_n)
 
-        self.record_undo_action(file_path, 'split_text_bubble', (d, [right_d, left_d]))
-        right_it.setSelected(True)
-        left_it.setSelected(False)
-        self.handle_text_selected(right_it)
+        self.record_undo_action(file_path, 'split_text_bubble', (d, new_dicts))
+        for idx_i, it_n in enumerate(new_items):
+            it_n.setSelected(idx_i == 0)
+        self.handle_text_selected(new_items[0])
+        if hasattr(self, 'refresh_layers_panel'):
+            self.refresh_layers_panel()
         self.queue_session_save()
-        self.status_bar.showMessage("فُصلت الفقاعة إلى فصّين (يمين / يسار) بنجاح. (Ctrl+Z للتراجع)", 3500)
+        self.status_bar.showMessage(f"فُصلت الفقاعة إلى {parts} أقسام (يمين ← يسار) بنجاح. (Ctrl+Z للتراجع)", 3500)
 
     def set_alignment(self, align_val, justify_all=False):
         j_all = bool(justify_all and align_val == Qt.AlignJustify)
@@ -35546,8 +37000,9 @@ class MutarrisApp(QMainWindow):
         ai_mode = getattr(self.view, '_ai_region_mode', False)
         cl_mode = getattr(self.view, '_clone_mode', False)
         ft_mode = getattr(self.view, '_free_text_mode', False)
+        qc_mode = getattr(self.view, '_quick_clean_box_mode', False)
         sn_on = bool(getattr(self.view, '_snap_guides_enabled', False))
-        sel_mode = not (e_mode or b_mode or i_mode or p_mode or c_mode or m_mode or ai_mode or cl_mode or ft_mode)
+        sel_mode = not (e_mode or b_mode or i_mode or p_mode or c_mode or m_mode or ai_mode or cl_mode or ft_mode or qc_mode)
 
         states = [
             (getattr(self, 'btn_select_canvas', None), sel_mode),
@@ -35558,6 +37013,7 @@ class MutarrisApp(QMainWindow):
             (getattr(self, 'btn_inpaint_brush_canvas', None), b_mode and b_target == 'inpaint'),
             (getattr(self, 'btn_inpaint_eraser_canvas', None), e_mode and e_target == 'inpaint'),
             (getattr(self, 'btn_inpaint_canvas', None), i_mode),
+            (getattr(self, 'btn_quick_clean_box_canvas', None), qc_mode),
             (getattr(self, 'btn_clone_stamp_canvas', None), cl_mode),
             (getattr(self, 'btn_modesty_brush_canvas', None), m_mode in ('brush', 'eyedropper')),
             (getattr(self, 'btn_modesty_eraser_canvas', None), m_mode == 'eraser'),
@@ -35587,6 +37043,7 @@ class MutarrisApp(QMainWindow):
             "inpaint_brush": b_mode and b_target == 'inpaint',
             "inpaint_eraser": e_mode and e_target == 'inpaint',
             "inpaint_direct": i_mode,
+            "quick_clean_box": qc_mode,
             "clone_stamp": cl_mode,
             "modesty_brush": m_mode in ('brush', 'eyedropper'),
             "modesty_eraser": m_mode == 'eraser',
@@ -36001,6 +37458,8 @@ class MutarrisApp(QMainWindow):
                 self.selected_text_edit.selectAll()
         if not keep_mode:
             self.view.set_free_text_mode(False)
+        if hasattr(self, 'refresh_layers_panel'):
+            self.refresh_layers_panel()
         self.queue_session_save()
         return item
 
@@ -40014,7 +41473,9 @@ class MutarrisApp(QMainWindow):
             if modesty_img is not None and not modesty_img.isNull():
                 painter.drawImage(0, 0, modesty_img)
 
-            for t in texts:
+            for t_idx, t in enumerate(texts):
+                if t.get("hidden"):
+                    continue
                 t_item = t.get("item")
                 is_live_item = False
                 if t_item is not None:
@@ -40104,8 +41565,10 @@ class MutarrisApp(QMainWindow):
                 )
                 painter.restore()
 
-            # رسم الشعارات المصورة (Image Watermarks)
+            # رسم الشعارات المصورة والصور المضافة (غير المخفية فقط)
             for wm in wm_map.get(file_path, []):
+                if wm.get("hidden"):
+                    continue
                 wm_item = wm.get("item")
                 if wm_item is not None:
                     try:

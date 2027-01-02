@@ -49,6 +49,7 @@ hiddenimports = [
     "style_engine",
     "style_engine.arabic_style_brain",
     "advanced_tools",
+    "ai_runtime",
     "ai_region_tools",
     "api_translator",
     "help_guide",
@@ -158,7 +159,7 @@ if sys.platform == "darwin":
         if os.path.exists(os.path.join(project_root, "mutarris_icon.icns"))
         else None
     )
-    _app_ver = os.environ.get("MUTARRIS_VERSION", "1.0.12").lstrip("vV") or "1.0.12"
+    _app_ver = os.environ.get("MUTARRIS_VERSION", "1.0.13").lstrip("vV") or "1.0.13"
     app = BUNDLE(
         coll,
         name="Mutarris.app",

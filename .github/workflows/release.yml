@@ -31,18 +31,36 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
+          pip uninstall -y onnxruntime || true
+          pip install "onnxruntime-directml>=1.16.0"
           pip uninstall -y opencv-python
           pip install --force-reinstall --no-deps "opencv-python-headless>=4.8.0"
 
       - name: مزامنة مكتبات التشغيل لويندوز
         run: |
           python -c "import os, shutil, PyQt5; qt_bin = os.path.join(os.path.dirname(PyQt5.__file__), 'Qt5', 'bin'); sys32 = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32'); [shutil.copy2(os.path.join(sys32, n), os.path.join(qt_bin, n)) for n in ('msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','vcruntime140.dll','vcruntime140_1.dll','concrt140.dll') if os.path.exists(os.path.join(sys32, n)) and os.path.exists(os.path.join(qt_bin, n))]; print('SYNCED_QT_BIN:', qt_bin)"
-          python -c "import PyQt5.QtWidgets, onnxruntime; print('WIN_IMPORT_OK', onnxruntime.__version__)"
+          python -c "import PyQt5.QtWidgets, onnxruntime as ort, rapidocr_onnxruntime, cv2; provs = ort.get_available_providers(); print('WIN_IMPORT_OK', ort.__version__, provs); assert 'DmlExecutionProvider' in provs, f'Missing DmlExecutionProvider in {provs}'"
 
       - name: بناء البرنامج لويندوز
         env:
           OMP_NUM_THREADS: "1"
         run: pyinstaller --noconfirm --clean mutarris.spec
+
+      - name: التأكد من تضمين DirectML.dll
+        shell: pwsh
+        run: |
+          $dmlFound = Get-ChildItem -Path "dist\Mutarris" -Filter "DirectML.dll" -Recurse -ErrorAction SilentlyContinue
+          if (-not $dmlFound) {
+            $src = python -c "import os, onnxruntime; p = os.path.join(os.path.dirname(onnxruntime.__file__), 'capi', 'DirectML.dll'); print(p if os.path.exists(p) else '')"
+            if ($src) {
+              Copy-Item -Path $src -Destination "dist\Mutarris\DirectML.dll" -Force
+              Write-Host "COPIED_DIRECTML_DLL: $src"
+            } else {
+              Write-Host "WARN: DirectML.dll not found in onnxruntime capi"
+            }
+          } else {
+            Write-Host "DIRECTML_DLL_BUNDLED: $($dmlFound.FullName)"
+          }
 
       - name: نسخ الخطوط الخمسة المعتمدة وملف الإصدار
         shell: pwsh
@@ -192,7 +210,7 @@ jobs:
           pip install -r requirements.txt pyinstaller
           pip uninstall -y opencv-python || true
           pip install --force-reinstall --no-deps "opencv-python-headless>=4.8.0"
-          python -c "import PyQt5.QtWidgets, onnxruntime, cv2; print('MAC_IMPORT_OK', onnxruntime.__version__)"
+          python -c "import PyQt5.QtWidgets, onnxruntime as ort, cv2; print('MAC_IMPORT_OK', ort.__version__, ort.get_available_providers())"
 
       - name: إنشاء أيقونة ماك (icns)
         run: |

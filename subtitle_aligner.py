@@ -26,6 +26,11 @@ except ImportError:
     ort = None
 
 try:
+    import ai_runtime
+except ImportError:
+    ai_runtime = None
+
+try:
     import pykakasi
     import jaconv
     _KKS = pykakasi.kakasi()
@@ -2390,6 +2395,41 @@ class LatinOCROnnx:
         self._rec_only = None
         self._init_done = False
         self.available = False
+        if ai_runtime is not None:
+            ai_runtime.register_model_holder(self)
+
+    def is_loaded(self) -> bool:
+        return self._ocr is not None or self._rec_only is not None
+
+    def release_model(self) -> bool:
+        had = self.is_loaded()
+        self._ocr = None
+        self._rec_only = None
+        self._init_done = False
+        return had
+
+    def detect_boxes_raw(self, img_bgr):
+        """إرجاع صناديق النصوص اللاتينية بصيغة [(x0, y0, x1, y1, text, score), ...]."""
+        self._ensure_loaded()
+        if not self.available or self._ocr is None or img_bgr is None or img_bgr.size == 0:
+            return []
+        if ai_runtime is not None:
+            ai_runtime.touch_model_holder(self)
+        try:
+            result, _ = self._ocr(img_bgr)
+            out = []
+            for entry in (result or []):
+                if not entry or len(entry) < 3:
+                    continue
+                box, txt, sc = entry[0], str(entry[1] or "").strip(), float(entry[2] or 0.0)
+                if not txt:
+                    continue
+                xs = [float(p[0]) for p in box]
+                ys = [float(p[1]) for p in box]
+                out.append((int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys)), txt, sc))
+            return out
+        except Exception:
+            return []
 
     def _ensure_loaded(self):
         if self._init_done:
@@ -2425,6 +2465,8 @@ class LatinOCROnnx:
         self._ensure_loaded()
         if not self.available or self._ocr is None:
             return '', 0.0
+        if ai_runtime is not None:
+            ai_runtime.touch_model_holder(self)
         try:
             if isinstance(img_bgr_or_pil, np.ndarray):
                 arr = img_bgr_or_pil
@@ -2712,47 +2754,86 @@ class EnglishComicOCROnnx:
         self._u2b = {}
         self._prompt_embeds = None
         self._use_cache_name = None
-        if ort is None:
-            return
-        req_files = (
+        self._req_files = (
             "vision_encoder_int8.onnx",
             "embed_tokens_int8.onnx",
             "encoder_model_int8.onnx",
             "decoder_model_merged_int8.onnx",
             "vocab.json",
         )
-        if not all(os.path.isfile(os.path.join(model_dir, fn)) for fn in req_files):
+        if ort is None:
             return
+        if not all(os.path.isfile(os.path.join(model_dir, fn)) for fn in self._req_files):
+            return
+        self.available = True
+        if ai_runtime is not None:
+            ai_runtime.register_model_holder(self)
+        self._ensure_loaded()
+
+    def is_loaded(self) -> bool:
+        return self._vision is not None or self._decoder is not None
+
+    def release_model(self) -> bool:
+        had = self.is_loaded()
+        self._vision = None
+        self._embed = None
+        self._encoder = None
+        self._decoder = None
+        self._prompt_embeds = None
+        return had
+
+    def _ensure_loaded(self) -> bool:
+        if self._vision is not None and self._embed is not None and self._encoder is not None and self._decoder is not None:
+            return True
+        if ort is None or not all(os.path.isfile(os.path.join(self.model_dir, fn)) for fn in self._req_files):
+            self.available = False
+            return False
         try:
-            sess_opts = ort.SessionOptions()
-            sess_opts.intra_op_num_threads = max(1, (os.cpu_count() or 4) - 1)
-            self._vision = ort.InferenceSession(os.path.join(model_dir, "vision_encoder_int8.onnx"), sess_opts, providers=["CPUExecutionProvider"])
-            self._embed = ort.InferenceSession(os.path.join(model_dir, "embed_tokens_int8.onnx"), sess_opts, providers=["CPUExecutionProvider"])
-            self._encoder = ort.InferenceSession(os.path.join(model_dir, "encoder_model_int8.onnx"), sess_opts, providers=["CPUExecutionProvider"])
-            self._decoder = ort.InferenceSession(os.path.join(model_dir, "decoder_model_merged_int8.onnx"), sess_opts, providers=["CPUExecutionProvider"])
+            threads = max(1, (os.cpu_count() or 4) - 1)
+            if ai_runtime is not None:
+                # Florence-2 INT8 stays on CPU for stable dynamic vision/KV shapes across OSes
+                self._vision, _ = ai_runtime.create_onnx_session(os.path.join(self.model_dir, "vision_encoder_int8.onnx"), allow_gpu=False, threads=threads, tag="florence_vision")
+                self._embed, _ = ai_runtime.create_onnx_session(os.path.join(self.model_dir, "embed_tokens_int8.onnx"), allow_gpu=False, threads=threads, tag="florence_embed")
+                self._encoder, _ = ai_runtime.create_onnx_session(os.path.join(self.model_dir, "encoder_model_int8.onnx"), allow_gpu=False, threads=threads, tag="florence_encoder")
+                self._decoder, _ = ai_runtime.create_onnx_session(os.path.join(self.model_dir, "decoder_model_merged_int8.onnx"), allow_gpu=False, threads=threads, tag="florence_decoder")
+            else:
+                sess_opts = ort.SessionOptions()
+                sess_opts.intra_op_num_threads = threads
+                self._vision = ort.InferenceSession(os.path.join(self.model_dir, "vision_encoder_int8.onnx"), sess_opts, providers=["CPUExecutionProvider"])
+                self._embed = ort.InferenceSession(os.path.join(self.model_dir, "embed_tokens_int8.onnx"), sess_opts, providers=["CPUExecutionProvider"])
+                self._encoder = ort.InferenceSession(os.path.join(self.model_dir, "encoder_model_int8.onnx"), sess_opts, providers=["CPUExecutionProvider"])
+                self._decoder = ort.InferenceSession(os.path.join(self.model_dir, "decoder_model_merged_int8.onnx"), sess_opts, providers=["CPUExecutionProvider"])
 
-            with open(os.path.join(model_dir, "vocab.json"), "r", encoding="utf-8") as f:
-                vocab = json.load(f)
-            self._id2tok = {int(v): k for k, v in vocab.items()}
-            tok_path = os.path.join(model_dir, "tokenizer.json")
-            if os.path.isfile(tok_path):
-                with open(tok_path, "r", encoding="utf-8") as f:
-                    tok_json = json.load(f)
-                for at in tok_json.get("added_tokens", []):
-                    self._id2tok[int(at["id"])] = at["content"]
-            self._u2b = {v: k for k, v in _bytes_to_unicode().items()}
+            if not self._id2tok:
+                with open(os.path.join(self.model_dir, "vocab.json"), "r", encoding="utf-8") as f:
+                    vocab = json.load(f)
+                self._id2tok = {int(v): k for k, v in vocab.items()}
+                tok_path = os.path.join(self.model_dir, "tokenizer.json")
+                if os.path.isfile(tok_path):
+                    with open(tok_path, "r", encoding="utf-8") as f:
+                        tok_json = json.load(f)
+                    for at in tok_json.get("added_tokens", []):
+                        self._id2tok[int(at["id"])] = at["content"]
+            if not self._u2b:
+                self._u2b = {v: k for k, v in _bytes_to_unicode().items()}
 
-            # Prompt: "<s>What is the text in the image, with regions?</s>"
             prompt_ids = np.array([[0, 2264, 16, 5, 2788, 11, 5, 2274, 6, 19, 3806, 116, 2]], dtype=np.int64)
             self._prompt_embeds = self._embed.run(None, {"input_ids": prompt_ids})[0]
             self._use_cache_name = next((i.name for i in self._decoder.get_inputs() if "use_cache" in i.name), None)
             self.available = True
+            return True
         except Exception:
+            self.release_model()
             self.available = False
+            return False
 
     def recognize(self, img_bgr_or_pil) -> str:
         if not self.available or img_bgr_or_pil is None:
             return ""
+        if not self._ensure_loaded():
+            return ""
+        if ai_runtime is not None:
+            ai_runtime.touch_model_holder(self)
         try:
             if isinstance(img_bgr_or_pil, np.ndarray):
                 arr_in = img_bgr_or_pil
@@ -2917,14 +2998,44 @@ class MangaOCROnnx:
         vocab_path = os.path.join(model_dir, 'vocab.txt')
         enc_path = os.path.join(model_dir, 'encoder_model.onnx')
         dec_path = os.path.join(model_dir, 'decoder_model.onnx')
+        self._enc_path = enc_path
+        self._dec_path = dec_path
         if os.path.exists(vocab_path) and os.path.exists(enc_path) and os.path.exists(dec_path):
             with open(vocab_path, 'r', encoding='utf-8') as f:
                 self.vocab = [line.rstrip('\n') for line in f]
-            sess_opts = ort.SessionOptions()
-            sess_opts.intra_op_num_threads = max(1, (os.cpu_count() or 4) - 1)
-            self.encoder = ort.InferenceSession(enc_path, sess_opts, providers=['CPUExecutionProvider'])
-            self.decoder = ort.InferenceSession(dec_path, sess_opts, providers=['CPUExecutionProvider'])
             self.available = True
+            if ai_runtime is not None:
+                ai_runtime.register_model_holder(self)
+            self._ensure_loaded()
+
+    def is_loaded(self) -> bool:
+        return self.encoder is not None or self.decoder is not None
+
+    def release_model(self) -> bool:
+        had = self.is_loaded()
+        self.encoder = None
+        self.decoder = None
+        return had
+
+    def _ensure_loaded(self) -> bool:
+        if self.encoder is not None and self.decoder is not None:
+            return True
+        if ort is None or not (os.path.exists(self._enc_path) and os.path.exists(self._dec_path)):
+            return False
+        try:
+            threads = max(1, (os.cpu_count() or 4) - 1)
+            if ai_runtime is not None:
+                self.encoder, _ = ai_runtime.create_onnx_session(self._enc_path, allow_gpu=True, threads=threads, tag="manga_ocr_enc")
+                self.decoder, _ = ai_runtime.create_onnx_session(self._dec_path, allow_gpu=False, threads=threads, tag="manga_ocr_dec")
+            else:
+                sess_opts = ort.SessionOptions()
+                sess_opts.intra_op_num_threads = threads
+                self.encoder = ort.InferenceSession(self._enc_path, sess_opts, providers=['CPUExecutionProvider'])
+                self.decoder = ort.InferenceSession(self._dec_path, sess_opts, providers=['CPUExecutionProvider'])
+            return True
+        except Exception:
+            self.release_model()
+            return False
 
     def __call__(self, img_bgr_or_pil, ocr_lang="auto"):
         lang_mode = str(ocr_lang or "auto").strip().lower()
@@ -2945,7 +3056,9 @@ class MangaOCROnnx:
             return ''
 
         jp_text = ''
-        if self.available:
+        if self.available and self._ensure_loaded():
+            if ai_runtime is not None:
+                ai_runtime.touch_model_holder(self)
             if isinstance(img_bgr_or_pil, np.ndarray):
                 img_rgb = cv2.cvtColor(img_bgr_or_pil, cv2.COLOR_BGR2RGB)
                 pil_img = Image.fromarray(img_rgb)

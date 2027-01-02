@@ -105,6 +105,7 @@ TOOLBAR_DEFAULT_ITEMS = [
     {"id": "inpaint_brush", "label": "موسّعة الترميم", "shortcut": "Shift+B", "default_pinned": True},
     {"id": "inpaint_eraser", "label": "مساحة الترميم", "shortcut": "Shift+E", "default_pinned": True},
     {"id": "inpaint_direct", "label": "الترميم المباشر", "shortcut": "R", "default_pinned": True},
+    {"id": "quick_clean_box", "label": "مربع تنظيف ذكي", "shortcut": "Q", "default_pinned": True},
     {"id": "clone_stamp", "label": "فرشاة الاستنساخ", "shortcut": "S", "default_pinned": True},
     {"id": "modesty_brush", "label": "فرشاة الستر", "shortcut": "M", "default_pinned": True},
     {"id": "modesty_eraser", "label": "ممحاة الستر", "shortcut": "Shift+M", "default_pinned": True},

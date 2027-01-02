@@ -1297,7 +1297,7 @@ def export_page_to_psd(image_path, texts_list=None, bleach_qimg=None, inpaint_qi
             layer_records.append(_create_psd_layer_from_rgba(crop_m, top_m, bot_m, lft_m, rgt_m, "ستر وتعديل الرسم"))
 
     # 3. طبقات النصوص المستقلة لكل فقاعة (مع تضمين TySh + lfx2 أصلية قابلة للتعديل)
-    texts_list = texts_list or []
+    texts_list = [t for t in (texts_list or []) if not (isinstance(t, dict) and t.get("hidden"))]
     for idx, t in enumerate(texts_list):
         res = render_single_text_to_rgba(t, w, h, return_meta=True)
         if res is None:
@@ -1338,8 +1338,9 @@ def export_page_to_psd(image_path, texts_list=None, bleach_qimg=None, inpaint_qi
         )
         layer_records.append(txt_layer)
 
-    # 4. طبقات الشعارات (إن وُجدت)
-    for wm_idx, wm in enumerate(watermarks_list or []):
+    # 4. طبقات الشعارات والصور (إن وُجدت)
+    visible_wms = [wm for wm in (watermarks_list or []) if not (isinstance(wm, dict) and wm.get("hidden"))]
+    for wm_idx, wm in enumerate(visible_wms):
         wm_res = _render_watermark_layer_rgba(wm, w, h)
         if wm_res is None:
             continue
